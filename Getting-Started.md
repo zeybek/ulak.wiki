@@ -219,6 +219,45 @@ SELECT ulak.send_batch('my-webhook', ARRAY[
 ]);
 ```
 
+## Upgrading
+
+Upgrade scripts ship for every released version (`sql/ulak--X--Y.sql`), and
+PostgreSQL chains them, so any installed version can move to the current one
+with a single `ALTER EXTENSION`. Because ulak is loaded through
+`shared_preload_libraries`, the order matters:
+
+```bash
+# 1. Install the new shared library and SQL files
+make ENABLE_KAFKA=1 ... && make ENABLE_KAFKA=1 ... install
+
+# 2. Restart PostgreSQL (backends keep the old ulak.so until restart, and the
+#    shared-memory layout / new C functions only exist in the new library)
+pg_ctl restart
+
+# 3. Update the extension in every database that has it
+psql -d mydb -c "ALTER EXTENSION ulak UPDATE;"
+```
+
+Check the result with `SELECT extversion FROM pg_extension WHERE extname = 'ulak';`.
+The old SQL surface keeps working against the new library between steps 2 and 3,
+so the worker does not have to be stopped.
+
+### Notable changes when upgrading to 0.1.0
+
+- `ulak_application` and `ulak_monitor` no longer have `SELECT` on `ulak.endpoints`
+  (its `config` column holds credentials). Read endpoint state through the new
+  `ulak.endpoint_status` view or `ulak.get_endpoint_health()`, which both roles may use.
+- A `signing_secret` of the form `whsec_<base64>` is base64-decoded before signing,
+  as the Standard Webhooks libraries expect. Receivers that verified with the raw
+  string must switch to the decoded key; a `whsec_` secret that is not valid base64
+  is rejected at endpoint creation.
+- `ulak.redrive_message()` raises an error for DLQ rows that are not in `failed` state
+  instead of creating a duplicate; `ordering_key` is preserved on redrive.
+- `ulak.metrics()` no longer emits `spawns_total`, `spawn_failures_total` and
+  `restarts_total`.
+- `ulak.database` is a `POSTMASTER` parameter: changing it needs a restart, not a reload.
+- `webhook-id` / `ce-id` are `msg_<queue id>` on every delivery path.
+
 ## What's Next
 
 - [System Architecture](Architecture) -- Understand the worker model, queue design, and dispatcher factory

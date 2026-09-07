@@ -27,14 +27,15 @@ GRANT ulak_admin TO ops_user;
 | Role | Purpose | Table Access | Function Access |
 |------|---------|-------------|-----------------|
 | **ulak_admin** | Operations and administration | Full CRUD (SELECT, INSERT, UPDATE, DELETE) on all tables | All functions |
-| **ulak_application** | Application message sending | SELECT-only on all tables | send, send_with_options, send_batch, send_batch_with_priority, publish, publish_batch, get_worker_status, metrics, _shmem_metrics |
-| **ulak_monitor** | Read-only monitoring and observability | SELECT-only on all tables | health_check, get_worker_status, get_endpoint_health, dlq_summary, metrics, _shmem_metrics |
+| **ulak_application** | Application message sending | SELECT on all tables except `endpoints` (use the `endpoint_status` view) | send, send_with_options, send_batch, send_batch_with_priority, publish, publish_batch, get_worker_status, get_endpoint_health, enable_fast_mode, metrics, _shmem_metrics |
+| **ulak_monitor** | Read-only monitoring and observability | SELECT on all tables except `endpoints` (use the `endpoint_status` view) | health_check, get_worker_status, get_endpoint_health, dlq_summary, metrics, _shmem_metrics |
 
 ### Permission Matrix -- Tables
 
 | Table | ulak_admin | ulak_application | ulak_monitor | PUBLIC |
 |-------|-----------|-----------------|-------------|--------|
-| endpoints | SELECT, INSERT, UPDATE, DELETE | SELECT | SELECT | -- |
+| endpoints | SELECT, INSERT, UPDATE, DELETE | -- (config holds credentials) | -- (config holds credentials) | -- |
+| endpoint_status (view) | SELECT | SELECT | SELECT | -- |
 | queue | SELECT, INSERT, UPDATE, DELETE | SELECT | SELECT | -- |
 | dlq | SELECT, INSERT, UPDATE, DELETE | SELECT | SELECT | -- |
 | archive | SELECT, INSERT, UPDATE, DELETE | SELECT | SELECT | -- |
@@ -86,15 +87,19 @@ GRANT ulak_admin TO ops_user;
 | **Monitoring** | | | |
 | health_check() | EXECUTE | -- | EXECUTE |
 | get_worker_status() | EXECUTE | EXECUTE | EXECUTE |
-| get_endpoint_health(text) | -- | -- | EXECUTE |
+| get_endpoint_health(text) | EXECUTE | EXECUTE | EXECUTE |
 | metrics() | EXECUTE | EXECUTE | EXECUTE |
 | _shmem_metrics() | EXECUTE | EXECUTE | EXECUTE |
+| **Utility** | | | |
+| enable_fast_mode() | EXECUTE | EXECUTE | -- |
+| _check_backpressure(bigint) | EXECUTE | -- | -- |
+| _active_queue_count(bigint) | EXECUTE | -- | -- |
 
 ### SECURITY DEFINER Functions
 
-Eight functions use `SECURITY DEFINER` to execute with the privileges of the extension owner rather than the calling user. This is the mechanism that allows `ulak_application` to insert messages into the queue without having direct `INSERT` permission on the `queue` table.
+Ten functions use `SECURITY DEFINER` to execute with the privileges of the extension owner rather than the calling user. This is the mechanism that allows `ulak_application` to insert messages into the queue without having direct `INSERT` permission on the `queue` table, and lets `ulak_monitor` / `ulak_application` read endpoint health through `get_endpoint_health()` and `metrics()` without SELECT on `ulak.endpoints` (whose `config` column holds credentials).
 
-All eight functions set an explicit search path to prevent search-path hijacking:
+All ten functions set an explicit search path to prevent search-path hijacking:
 
 ```sql
 SECURITY DEFINER
@@ -424,9 +429,9 @@ ulak implements the [Standard Webhooks](https://www.standardwebhooks.com/) speci
 |--------|-------|
 | `webhook-id` | `msg_{message_id}` -- unique message identifier |
 | `webhook-timestamp` | Unix epoch seconds |
-| `webhook-signature` | `v1,{base64(HMAC-SHA256(secret, "{id}.{ts}.{body}"))}` |
+| `webhook-signature` | `v1,{base64(HMAC-SHA256(key, "{id}.{ts}.{body}"))}` |
 
-The HMAC result is zeroed with `explicit_bzero()` immediately after base64 encoding.
+The HMAC key is derived from `signing_secret` exactly as the Standard Webhooks libraries expect: a secret of the form `whsec_<base64>` is base64-decoded and the decoded bytes are the key (a `whsec_` secret that is not valid base64 is rejected at endpoint creation); a secret without the prefix is used as the raw key. `webhook-id` is `msg_<ulak.queue.id>` on every delivery path, so it is stable across retries and unique per message. The HMAC result is zeroed with `explicit_bzero()` immediately after base64 encoding.
 
 #### Receiver-Side Verification
 

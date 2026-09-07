@@ -179,7 +179,7 @@ When no `options.security.protocol` is specified, librdkafka defaults to `PLAINT
 Kafka headers are key-value string pairs attached to each message. ulak supports headers from two sources:
 
 1. **Static headers** from the endpoint `headers` config field -- attached to every message sent through the endpoint.
-2. **Per-message headers** via `dispatch_ex` -- passed through the message `metadata` at dispatch time.
+2. **Per-message headers** from `ulak.queue.headers` -- a flat JSON object of string key/value pairs on the message row (for example `{"x-trace": "abc"}`), forwarded in both synchronous and batch mode. The message `metadata` object can additionally carry a `key` that overrides the endpoint-level message key.
 
 When both sources provide the same header key, the per-message header takes precedence and overrides the static value.
 

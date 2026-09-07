@@ -21,7 +21,7 @@ These parameters control background worker processes. Both require a **server re
 
 | Parameter | Type | Default | Range | Context | Description |
 |-----------|------|---------|-------|---------|-------------|
-| `ulak.database` | string | `"postgres"` | -- | SIGHUP | Database name that background workers connect to |
+| `ulak.database` | string | `"postgres"` | -- | POSTMASTER | Database name that background workers connect to (read once at worker start; changing it requires a restart) |
 | `ulak.log_level` | enum | `warning` | `error`, `warning`, `info`, `debug` | SIGHUP | Extension log verbosity level |
 
 ---

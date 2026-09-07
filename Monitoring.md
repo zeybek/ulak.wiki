@@ -205,7 +205,7 @@ Each monitoring function is granted to specific RBAC roles. The table below show
 |----------|:---:|:---:|:---:|
 | `health_check()` | yes | no | yes |
 | `get_worker_status()` | yes | yes | yes |
-| `get_endpoint_health()` | no | no | yes |
+| `get_endpoint_health()` | yes | yes | yes |
 | `dlq_summary()` | yes | no | yes |
 | `_shmem_metrics()` | yes | yes | yes |
 | `metrics()` | yes | yes | yes |

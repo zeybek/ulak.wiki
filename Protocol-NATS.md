@@ -89,7 +89,7 @@ The NATS dispatcher operates in one of two modes depending on the `jetstream` co
 | Publisher ACK | No -- fire-and-forget | Yes -- `jsPubAck` with sequence number |
 | Deduplication | No | Yes -- via `Nats-Msg-Id` header |
 | Batch flush | `natsConnection_FlushTimeout` | `js_PublishAsyncComplete` |
-| Failed message tracking | No per-message tracking | `js_PublishAsyncGetPendingList` |
+| Failed message tracking | No per-message tracking | `AckHandler` callback per message + `js_PublishAsyncGetPendingList` for unacknowledged ones |
 
 ### Core NATS Mode
 
@@ -291,7 +291,7 @@ The NATS dispatcher supports batch operations through the produce/flush pattern.
 
 1. **produce()** -- Calls `js_PublishMsgAsync()` to enqueue the message without waiting for acknowledgment. Message ownership transfers to the NATS library.
 
-2. **flush()** -- Calls `js_PublishAsyncComplete()` with the configured timeout. Then retrieves failed messages via `js_PublishAsyncGetPendingList()`. Failed messages are matched back to the pending array by `Nats-Msg-Id` header.
+2. **flush()** -- Calls `js_PublishAsyncComplete()` with the configured timeout. Every PubAck (positive or error) is delivered to ulak's `AckHandler` callback, which marks the matching pending entry (by `Nats-Msg-Id`) as success or as a classified failure; messages still unacknowledged after the timeout are retrieved via `js_PublishAsyncGetPendingList()` and marked `[RETRYABLE]`. A message is only ever reported as delivered when the broker positively acknowledged it — a JetStream error (missing stream, no responders, permission) is never silently treated as success.
 
 ### Core NATS Batch
 

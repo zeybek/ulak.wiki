@@ -222,17 +222,7 @@ ulak enforces a configurable queue size limit to prevent unbounded memory and di
 
 ### How It Works
 
-The `_check_backpressure()` function uses an `OFFSET` probe instead of `COUNT(*)` to achieve O(1) cost regardless of queue size:
-
-```sql
-PERFORM 1
-FROM ulak.queue
-WHERE status IN ('pending', 'processing')
-OFFSET v_threshold_offset
-LIMIT 1;
-```
-
-If a row exists at that offset, the queue has exceeded the limit. This avoids a full table scan.
+`_check_backpressure()` (and the C `send()` path) compare the limit against `ulak._active_queue_count()`, a count of pending + processing messages that is cached in shared memory and refreshed at most once per second per database. Every call is therefore O(1); the queue is counted once per second instead of once per `send()`. In between, each admitted send adds the rows it is about to insert to the cached count, so a burst of sends inside the one-second window still runs into the limit; the next real count replaces those reservations. Rows completed by workers within the window are not subtracted until the next count, so the check errs on the side of rejecting slightly early rather than overshooting.
 
 For `publish()` and `publish_batch()`, the projected fan-out count (number of matching subscriptions) is calculated first and passed to `_check_backpressure()` so that a single publish that would create millions of fan-out messages is rejected before any inserts.
 
@@ -242,8 +232,8 @@ When the queue is full, the function raises:
 
 ```
 SQLSTATE 53400 (configuration_limit_exceeded)
-[ulak] Queue backpressure: pending/processing queue at current workload
-would exceed limit ...
+[ulak] Queue backpressure: pending/processing queue (N) plus M projected
+additional messages would exceed limit ...
 ```
 
 Applications should catch this error and implement client-side backoff.

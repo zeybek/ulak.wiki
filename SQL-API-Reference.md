@@ -422,6 +422,8 @@ ulak.redrive_message(p_dlq_id bigint) → bigint
 **Implementation:** PL/pgSQL
 **Roles:** A
 
+The DLQ row is locked (`FOR UPDATE`) for the duration of the call and must be in `failed` state; redriving the same row twice raises an error instead of creating a duplicate. `ordering_key`, `priority`, `headers` and `metadata` are preserved; `retry_count` is reset to 0.
+
 ```sql
 SELECT ulak.redrive_message(101);
 ```
@@ -693,8 +695,8 @@ ulak.get_endpoint_health(p_endpoint_name text DEFAULT NULL) → TABLE(
 |-----------|------|---------|-------------|
 | `p_endpoint_name` | `text` | `NULL` | Endpoint name; NULL returns all endpoints |
 
-**Implementation:** PL/pgSQL
-**Roles:** M
+**Implementation:** PL/pgSQL (SECURITY DEFINER)
+**Roles:** A, P, M
 
 ```sql
 -- All endpoints
@@ -827,7 +829,7 @@ ulak.enable_fast_mode() → void
 ```
 
 **Implementation:** PL/pgSQL
-**Roles:** Any
+**Roles:** A, P
 
 ```sql
 SELECT ulak.enable_fast_mode();
@@ -841,7 +843,8 @@ SELECT ulak.send('my-webhook', '{"fast": true}'::jsonb);
 
 | Table | Columns | Purpose |
 |-------|:-------:|---------|
-| `ulak.endpoints` | 15 | Endpoint configurations including circuit breaker state |
+| `ulak.endpoints` | 15 | Endpoint configurations including circuit breaker state (`config` holds credentials: admin-only) |
+| `ulak.endpoint_status` (view) | 13 | `endpoints` without `config`/`retry_policy`; readable by all three roles |
 | `ulak.queue` | 22 | Transactional message queue (pending and in-flight) |
 | `ulak.dlq` | 22 | Dead letter queue for failed messages |
 | `ulak.archive` | 23 | Monthly-partitioned archive of completed messages |

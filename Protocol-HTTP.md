@@ -84,7 +84,7 @@ The second argument to `create_endpoint` is the protocol name (`'http'`), and th
 | `headers` | object | `{"Content-Type": "application/json"}` | Static headers added to every request. Header names and values are validated against CR/LF injection. |
 | `timeout` | number (1-300) | GUC `ulak.http_timeout` (10) | Request timeout in seconds. Overrides the global GUC for this endpoint. |
 | `connect_timeout` | number (1-60) | GUC `ulak.http_connect_timeout` (5) | Connection timeout in seconds. Overrides the global GUC for this endpoint. |
-| `signing_secret` | string | -- | HMAC key for [Standard Webhooks](https://www.standardwebhooks.com/) signing. When set, every request includes `webhook-id`, `webhook-timestamp`, and `webhook-signature` headers. |
+| `signing_secret` | string | -- | HMAC key for [Standard Webhooks](https://www.standardwebhooks.com/) signing. `whsec_<base64>` secrets are base64-decoded before signing (as receivers expect); other values are used as the raw key. When set, every request includes `webhook-id`, `webhook-timestamp`, and `webhook-signature` headers. |
 | `cloudevents` | boolean | `false` | Enable CloudEvents v1.0 envelope. |
 | `cloudevents_mode` | string | `"binary"` | `"binary"` (ce-* headers) or `"structured"` (JSON envelope). Only used when `cloudevents` is `true`. |
 | `cloudevents_type` | string | `"ulak.message"` | CloudEvents `type` attribute value. |
@@ -95,7 +95,7 @@ The second argument to `create_endpoint` is the protocol name (`'http'`), and th
 | `tls_pinned_public_key` | string | -- | Certificate pin in `sha256//base64hash=` format. Rejects connections if the server certificate does not match. |
 | `proxy` | object | -- | Proxy configuration. See [Proxy Support](#proxy-support). |
 | `auto_disable_on_gone` | boolean | `false` | Automatically disable the endpoint when an HTTP 410 Gone response is received. |
-| `rate_limit` | number | -- | Maximum requests per second for this endpoint (token bucket in shared memory). |
+| `rate_limit` | number | -- | Maximum requests per second for this endpoint (token bucket in shared memory). Messages that exceed the limit are deferred by roughly one token interval (100 ms – 60 s) instead of being re-fetched on every poll. |
 
 Unknown configuration keys are rejected with an error listing all valid keys. This prevents silent misconfiguration from typos.
 
@@ -356,7 +356,9 @@ ulak implements the [Standard Webhooks](https://www.standardwebhooks.com/) speci
 |--------|-------|
 | `webhook-id` | `msg_{message_id}` |
 | `webhook-timestamp` | Unix epoch seconds |
-| `webhook-signature` | `v1,{base64(HMAC-SHA256(secret, "{id}.{ts}.{body}"))}` |
+| `webhook-signature` | `v1,{base64(HMAC-SHA256(key, "{id}.{ts}.{body}"))}` |
+
+`webhook-id` is the `ulak.queue` row id on both the batch and the synchronous (`capture_response`, per-message headers/metadata) paths, so it is unique per message and identical across retries; receivers can safely de-duplicate on it. The signing key is the base64-decoded part of a `whsec_` secret, or the raw string for secrets without the prefix.
 
 ### Configuration
 
