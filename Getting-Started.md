@@ -242,6 +242,18 @@ Check the result with `SELECT extversion FROM pg_extension WHERE extname = 'ulak
 The old SQL surface keeps working against the new library between steps 2 and 3,
 so the worker does not have to be stopped.
 
+### Notable changes when upgrading to 0.2.0
+
+- Workers are woken through shared memory when a sending transaction commits;
+  the insert trigger no longer issues `NOTIFY ulak_new_msg`. If external worker
+  processes that `LISTEN` share the queue, set `ulak.wake_notify = on`.
+- A message can now be sent inside `PREPARE TRANSACTION`.
+- A batch is claimed in its own transaction before delivery: rows show as
+  `processing` while a broker is being called, and no worker holds row locks
+  or a snapshot during delivery. Keep every endpoint timeout well below
+  `ulak.stale_recovery_timeout` (see Reliability).
+- Redis `connect_timeout` also bounds host name resolution.
+
 ### Notable changes when upgrading to 0.1.0
 
 - `ulak_application` and `ulak_monitor` no longer have `SELECT` on `ulak.endpoints`

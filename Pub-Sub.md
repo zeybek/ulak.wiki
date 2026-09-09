@@ -89,7 +89,7 @@ SELECT ulak.publish('order.created', '{
 
 ### Batch Publish
 
-Publish multiple events of different types in a single call. All inserts happen in one transaction with a single `NOTIFY` at the end.
+Publish multiple events of different types in a single call. All inserts happen in one transaction and the workers are woken once at the end.
 
 ```sql
 SELECT ulak.publish_batch('[
@@ -106,7 +106,7 @@ SELECT ulak.publish_batch('[
 2. All active subscriptions for that event type are queried, joined with enabled endpoints.
 3. For each subscription, the JSONB filter (if set) is tested against the payload.
 4. Matching subscriptions produce one `INSERT INTO ulak.queue` row each, via a single `INSERT ... SELECT`.
-5. A single `pg_notify('ulak_new_msg', '')` is sent after all inserts complete.
+5. `ulak._wake_workers(NULL, NULL)` is called once after all inserts complete; the workers' latches are set when the transaction commits.
 
 Per-row insert triggers are suppressed during fan-out (same pattern as `send_batch()`), and re-enabled after the batch completes.
 

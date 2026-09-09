@@ -216,7 +216,7 @@ SELECT ulak.send_batch_with_priority('webhook',
 ### What Makes It Fast
 
 1. **Single INSERT:** All payloads are inserted via `unnest()` in one statement, avoiding per-row overhead.
-2. **Suppressed NOTIFY:** Per-row insert triggers are suppressed via `SET LOCAL ulak.suppress_notify = 'on'`. A single `pg_notify('ulak_new_msg', '')` is sent after the batch completes.
+2. **One wake-up:** The queue trigger is suppressed via `SET LOCAL ulak.suppress_notify = 'on'` and `ulak._wake_workers(NULL, NULL)` is called once after the batch, so the workers are woken a single time at commit.
 3. **Reduced WAL:** One transaction commit instead of N.
 
 ### Backpressure

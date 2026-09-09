@@ -38,7 +38,7 @@ The background worker will execute `XADD order-events * payload '{"order_id": 12
 | `db` | number (0 -- 15) | 0 | Database index. Sent as `SELECT db` after connection. |
 | `password` | string | -- | Redis AUTH password. |
 | `username` | string | -- | ACL username (Redis 6+). When provided with `password`, sends `AUTH username password`. |
-| `connect_timeout` | number (1 -- 3600) | 5 | Connection timeout in seconds. |
+| `connect_timeout` | number (1 -- 3600) | 5 | Connection timeout in seconds. Also bounds host name resolution: the name is resolved on a helper thread (hiredis itself resolves synchronously, outside its own timeout) and the address is cached for 60 s; a lookup that exceeds the timeout fails the delivery with a retryable error instead of stalling the worker. |
 | `command_timeout` | number (1 -- 3600) | 30 | Command execution timeout in seconds. |
 | `maxlen` | number (>= 0) | -- | Stream maximum length. Appended as `MAXLEN` to `XADD`. `0` means unlimited (no trimming). |
 | `maxlen_approximate` | boolean | true | Use `~` for approximate trimming. Faster because Redis avoids scanning the entire radix tree. |
@@ -345,7 +345,7 @@ Retryable errors cause the message to return to `pending` status with an increme
 
 | Parameter | Default | Range | Description |
 |-----------|---------|-------|-------------|
-| `ulak.redis_connect_timeout` | 5 s | 1 -- 60 | Connection timeout. Applied when establishing a new hiredis connection. |
+| `ulak.redis_connect_timeout` | 5 s | 1 -- 60 | Connection timeout. Applied to host name resolution and to establishing a new hiredis connection. |
 | `ulak.redis_command_timeout` | 30 s | 1 -- 300 | Command execution timeout. Applied to each `XADD` and pipeline flush operation. |
 | `ulak.redis_default_db` | 0 | 0 -- 15 | Default database index when not specified in endpoint config. |
 | `ulak.redis_default_port` | 6379 | 1 -- 65535 | Default port when not specified in endpoint config. |

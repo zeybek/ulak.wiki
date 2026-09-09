@@ -752,6 +752,22 @@ SELECT * FROM ulak._shmem_metrics();
 
 ---
 
+### ulak._wake_workers
+
+Internal. Records that the current transaction queued a message and wakes the responsible delivery worker(s) when the transaction commits. Every sending API and the queue trigger call it; applications never need to.
+
+```sql
+ulak._wake_workers(
+    p_id           bigint,   -- queue row id, or NULL to wake every worker
+    p_ordering_key text      -- the row's ordering key (partition), or NULL
+) → void
+```
+
+**Implementation:** C function (sets the worker's latch from a commit callback; with `ulak.wake_notify = on` also queues a throttled `NOTIFY ulak_new_msg`). The standalone schema installed by the external worker ships a PL/pgSQL twin that sends the throttled `NOTIFY`.
+**Roles:** A (called through the `SECURITY DEFINER` sending functions)
+
+---
+
 ## Lifecycle & Utility
 
 ### ulak.mark_expired_messages

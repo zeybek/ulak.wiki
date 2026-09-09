@@ -250,6 +250,10 @@ Applications should catch this error and implement client-side backoff.
 
 If a worker process crashes or a database connection drops while messages are in `processing` status, those messages become "stale" -- they will never be completed because no worker is working on them.
 
+Stale recovery is the safety net for crashes and immediate shutdowns only. The worker claims a batch in a committed transaction before delivering it, so an error raised during delivery or while writing results does not wait for the timeout: the worker returns those rows to `pending` itself (`batch_processor_release_claimed()`). A graceful stop (`SIGTERM`, `pg_ctl restart`) finishes the batch in flight first.
+
+Because the claim is committed, stale recovery could in principle hand a row to another worker while the first one is still delivering it. The worker therefore refreshes `processing_started_at` of its in-flight rows (a short heartbeat transaction between endpoint groups and between synchronous deliveries) once a quarter of `stale_recovery_timeout` has passed; keep every endpoint timeout well below `stale_recovery_timeout`, since a single flush or request cannot be interrupted for a heartbeat. Result updates are additionally guarded with `status = 'processing'`, so a row that was recovered and re-claimed meanwhile is never overwritten by the late result of its previous owner.
+
 ulak recovers stale messages in two ways:
 
 1. **Startup recovery (one-time):** When worker 0 starts, it resets all messages that have been in `processing` status longer than `stale_recovery_timeout`. This handles the case where the entire server restarted.

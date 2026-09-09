@@ -33,6 +33,8 @@ These parameters control background worker processes. Both require a **server re
 | `ulak.poll_interval` | int | 500ms | 100-60000 | SIGHUP | Queue polling frequency in milliseconds |
 | `ulak.batch_size` | int | 200 | 1-1000 | SIGHUP | Number of messages processed per batch cycle |
 | `ulak.max_queue_size` | int | 1000000 | 0-INT_MAX | SIGHUP | Backpressure threshold; 0 disables the limit |
+| `ulak.wake_notify` | bool | off | | SIGHUP | Also `NOTIFY ulak_new_msg` when messages are queued. Workers inside PostgreSQL are woken through shared memory at commit; turn this on only when external worker processes that LISTEN share the queue |
+| `ulak.notify_throttle_ms` | int | 100 | 0-60000 | SIGHUP | With `ulak.wake_notify = on`, a session sends at most one NOTIFY per this many milliseconds (0 = every commit). Every notifying commit is serialised by PostgreSQL behind one lock, so unthrottled NOTIFY caps the senders' commit rate |
 
 ---
 
@@ -53,7 +55,7 @@ ulak uses a linear backoff strategy. The delay for retry N is calculated as: `mi
 
 | Parameter | Type | Default | Range | Context | Description |
 |-----------|------|---------|-------|---------|-------------|
-| `ulak.stale_recovery_timeout` | int | 300s | 60-3600 | SIGHUP | Timeout in seconds after which in-flight messages are considered stuck and eligible for recovery |
+| `ulak.stale_recovery_timeout` | int | 300s | 60-3600 | SIGHUP | Timeout in seconds after which in-flight messages are considered stuck and eligible for recovery. Workers refresh `processing_started_at` of in-flight rows every quarter of this, so keep endpoint timeouts well below it. |
 
 ---
 

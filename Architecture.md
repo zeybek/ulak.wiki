@@ -15,7 +15,7 @@ ulak is a PostgreSQL extension that turns the database into a message dispatch e
  |  | INSERT INTO ulak.queue   |                                  |
  |  | (endpoint_id, payload)   |--+                               |
  |  +--------------------------+  |                               |
- |                                |  NOTIFY ulak_new_msg          |
+ |                                |  commit: SetLatch(worker)     |
  |                                v                               |
  |  ulak.queue table                                              |
  |  +----------------------------------------------------------+  |
@@ -108,7 +108,7 @@ while (!got_sigterm):
     |     get_extension_oid("ulak", missing_ok=true)
     |     Skip iteration if not installed
     |
-    +-- One-time: Async_Listen("ulak_new_msg")
+    +-- One-time: Async_Listen("ulak_new_msg") (only used with ulak.wake_notify = on)
     +-- One-time: Recover stale processing messages (worker_id=0 only)
     |
     +-- PG_TRY:
@@ -118,11 +118,12 @@ while (!got_sigterm):
     |     |     run_periodic_maintenance()          every 60 iterations
     |     |       (DLQ cleanup, event_log cleanup)
     |     |
-    |     +-- process_pending_messages_batch()      all workers
+    |     +-- batch_processor_run()                 all workers: claim+COMMIT, deliver, write+COMMIT
     |     +-- ulak_update_worker_activity()
     |
     +-- PG_CATCH:
           AbortCurrentTransaction()
+          batch_processor_release_claimed()           claimed rows back to pending
           MemoryContextDelete(worker_batch_context)   clean orphaned batch
           dispatcher_cache_destroy() + reinit          purge corrupted state
           Backoff: 1s normal, 30s after 10 consecutive errors
@@ -134,9 +135,40 @@ Worker 0 is the designated maintenance worker. It handles expiry marking, archiv
 
 ---
 
+
+## Waking the Workers
+
+A worker sleeps in `WaitLatch()` for `ulak.poll_interval`; the poll is the
+safety net, not the normal path. Every API that inserts into `ulak.queue`
+ends up in `ulak._wake_workers(id, ordering_key)` (`src/wake.c`): the sending
+backend records the partition the row hashes to — the same
+`(ordering_key IS NULL ? id : abs(hashtext(ordering_key))) % ulak.workers`
+formula the claim query uses — and a transaction callback sets that worker's
+latch once the commit is visible. `send()` and `send_with_options()` wake
+exactly one worker; `send_batch()`, `publish()` and the statement-level
+queue trigger wake all of them. Nothing is sent when the transaction rolls
+back, and a message can be sent inside a prepared transaction (`PREPARE
+TRANSACTION`), which `NOTIFY` never allowed.
+
+Earlier versions issued `NOTIFY ulak_new_msg` from the insert trigger.
+PostgreSQL delivers notifications in commit order and enforces that with one
+database-wide lock held by every notifying transaction until its commit
+completes, so with many concurrent senders the notifying commits capped at a
+few thousand per second and their latency grew with the client count. The
+latch path has no lock and costs a signal only when the target worker is
+actually asleep. `NOTIFY` is still available for external worker processes that share
+the queue and can only `LISTEN`: set `ulak.wake_notify = on` (throttled
+per session by `ulak.notify_throttle_ms`).
+
 ## Message Processing Pipeline
 
-The core of ulak is `process_pending_messages_batch()`. Each call executes within a single transaction: dequeue, dispatch, and status update are atomic.
+The core of ulak is `batch_processor_run()`. A batch runs in three phases, and no database transaction is open while the worker talks to a broker:
+
+1. **claim** — one transaction: dequeue with `FOR UPDATE SKIP LOCKED`, copy the rows out of SPI memory, mark them `processing`, apply circuit-breaker deferrals, `COMMIT`;
+2. **deliver** — no transaction: dispatch endpoint by endpoint;
+3. **write** — one transaction: completed/retry/failed updates, DLQ archive, circuit-breaker bookkeeping, `COMMIT`.
+
+Earlier versions kept a single transaction open across all three steps, so an unreachable broker held row locks and an old snapshot for the whole delivery timeout (30 s for Kafka). Now a slow broker costs only that worker's time; other workers keep claiming and completing their partitions, and the claimed rows are visible as `processing` to everyone. If the worker hits an error between claim and write, it puts the rows back to `pending` immediately (`batch_processor_release_claimed()`); only a crash leaves them to stale recovery.
 
 ### Step-by-Step
 
@@ -195,7 +227,9 @@ UPDATE ulak.queue SET status = 'processing',
 WHERE id = ANY($1::bigint[]);
 ```
 
-A single batch UPDATE atomically transitions all dequeued messages.
+A single batch UPDATE transitions all dequeued messages, and the claim transaction commits here. From this point the rows belong to this worker until it writes their result or releases them.
+
+The claim transaction ends here: the circuit-breaker decisions of step 6 are taken inside it, then it commits, and steps 6 (dispatch) to 7 run without a transaction until the result transaction of step 7 opens.
 
 **5. Group by endpoint**
 
@@ -231,9 +265,11 @@ Circuit breaker check
               +-- Per message: dispatch_ex() or dispatch() --> immediate result
 ```
 
+Between endpoint groups, and between the requests of a synchronous group, the worker refreshes `processing_started_at` of its in-flight rows once a quarter of `ulak.stale_recovery_timeout` has passed (a short heartbeat transaction), so a long batch is never mistaken for a stale one.
+
 **7. Status update (batch UPDATEs)**
 
-Messages are categorized into four groups, each handled by a single batch UPDATE:
+A new transaction is opened and messages are categorized into groups, each handled by a single batch UPDATE. Every UPDATE carries `AND status = 'processing'`: a row that stale recovery handed to another worker meanwhile is left alone, and only rows the failed-UPDATE actually changed (`RETURNING`) are archived to the DLQ.
 
 | Outcome | Status | Action |
 |---------|--------|--------|
@@ -241,6 +277,7 @@ Messages are categorized into four groups, each handled by a single batch UPDATE
 | Retryable error | `pending` | Increment retry_count, set next_retry_at with backoff |
 | Permanent error / max retries | `failed` | Batch UPDATE + DLQ archive |
 | Rate limited | `pending` | Revert to pending, no retry_count increment |
+| Not attempted (e.g. an error stopped the batch) | `pending` | Revert immediately, no retry_count increment |
 
 **8. Circuit breaker update**
 
@@ -248,7 +285,7 @@ One `ulak.update_circuit_breaker(endpoint_id, success)` call per endpoint (not p
 
 **9. Stats flush**
 
-After `CommitTransactionCommand()`, accumulated batch statistics are flushed to shared memory via `worker_flush_stats_to_shmem()`. Stats are never flushed before commit to avoid phantom metrics from rolled-back transactions.
+After the result transaction commits, accumulated batch statistics are flushed to shared memory via `worker_flush_stats_to_shmem()`. If that transaction had to be aborted, the rows are released back to `pending` and the counters are dropped, never flushed, to avoid phantom metrics.
 
 **10. Cleanup**
 
@@ -546,10 +583,10 @@ TopMemoryContext
 
 ### batch_context Lifecycle
 
-1. **Created** at the start of `process_pending_messages_batch()` as a child of `TopMemoryContext`.
+1. **Created** at the start of `batch_processor_run()` as a child of `TopMemoryContext`, so it outlives the claim transaction.
 2. **Active** during SPI tuple extraction -- all message field copies go here.
-3. **Survived** through dispatch -- dispatcher cache lives in its own context, but message payloads are read from batch_context.
-4. **Destroyed** after `CommitTransactionCommand()` -- a single `MemoryContextDelete()` frees all batch allocations at once, avoiding per-field pfree calls.
+3. **Current** during delivery -- error strings and dispatch results are allocated here while no transaction is open; the dispatcher cache lives in its own context.
+4. **Destroyed** after the result transaction commits (or the rows are released) -- a single `MemoryContextDelete()` frees all batch allocations at once, avoiding per-field pfree calls.
 
 ### PG_TRY / PG_CATCH Cleanup
 
