@@ -95,6 +95,8 @@ MQTT defines three Quality of Service levels that trade throughput for delivery 
 
 **QoS 2** provides the strongest guarantee at the cost of additional round trips. Use it when duplicate messages are unacceptable.
 
+**Publishes the broker refuses.** ulak connects with MQTT 3.1.1, whose acknowledgments carry no reason code. A broker that refuses a publish by its access rules can still acknowledge it (Mosquitto does), and the row is then marked `completed` although the message was dropped. Make sure the endpoint's user, and its client id (see `client_id` above), may publish to the topic. MQTT 5, whose acknowledgments carry a reason code, would let ulak report such a refusal; ulak does not use it yet.
+
 The default QoS level is controlled by the `ulak.mqtt_default_qos` GUC parameter (default: 1, at-least-once; earlier versions defaulted to 0) and can be overridden per-endpoint via the `qos` config field.
 
 ---
