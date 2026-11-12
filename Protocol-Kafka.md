@@ -35,7 +35,7 @@ The background worker will produce the message to the `order-events` topic on th
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `key` | string | -- | Static message key for partitioning. Can be overridden per-message via `metadata.key`. |
-| `partition` | number | -1 | Target partition. `-1` means automatic partitioning (murmur2 hash of key, or round-robin if no key). |
+| `partition` | number | -1 | Target partition, an integer from `-1` to `2147483647`. `-1` means automatic partitioning (murmur2 hash of key, or round-robin if no key). |
 | `headers` | object | -- | Static headers attached to every message. String key-value pairs. |
 | `options` | object | -- | librdkafka configuration options passed through directly. See [librdkafka Options](#librdkafka-options). |
 
@@ -72,7 +72,7 @@ The background worker will produce the message to the `order-events` topic on th
 
 ## librdkafka Options
 
-The `options` object passes any valid [librdkafka configuration property](https://github.com/confluentinc/librdkafka/blob/master/CONFIGURATION.md) directly to the producer. All values must be strings (librdkafka parses them internally).
+The `options` object passes any valid [librdkafka configuration property](https://github.com/confluentinc/librdkafka/blob/master/CONFIGURATION.md) directly to the producer. librdkafka takes every property as a string; JSON numbers and booleans are converted (`"linger.ms": 10` works), and other value types are skipped with a warning. A property librdkafka rejects is logged with its error.
 
 ### Common Options
 
@@ -100,12 +100,13 @@ When not specified in the `options` object, ulak applies these defaults to the l
 |--------|---------------|-----------|
 | `acks` | `all` | Wait for all in-sync replicas to acknowledge |
 | `retries` | `3` | Retry transient broker errors |
-| `batch.size` | `16384` | 16 KB batch size for throughput |
+| `batch.size` | `16384` | At most 16 KB of messages per batch request (librdkafka's own default is 1,000,000 bytes) |
 | `linger.ms` | `5` | Small delay to accumulate batches |
 | `compression.type` | `snappy` | Good compression ratio with low CPU |
+| `message.timeout.ms` | `ulak.kafka_delivery_timeout` (30000) | librdkafka stops retrying a message when ulak stops waiting for it (librdkafka's own default is 300000) |
 | `enable.idempotence` | `true` | Prevent duplicate messages on retry |
 
-These defaults prioritize durability and correctness. Override them in the `options` object when you need different trade-offs (e.g., `"acks": "1"` for lower latency at the cost of durability).
+These defaults prioritize durability and correctness. Override them in the `options` object when you need different trade-offs (e.g., `"acks": "1"` for lower latency at the cost of durability). The idempotent producer requires `acks=all`, so an `acks` of `0` or `1` (from `options` or `ulak.kafka_acks`) turns `enable.idempotence` off; setting `"enable.idempotence": "true"` together with `"acks": "1"` is refused by librdkafka and the endpoint cannot deliver.
 
 ---
 
@@ -207,7 +208,9 @@ The Kafka dispatcher uses asynchronous batch delivery for high throughput:
 ### Internal Details
 
 - A spinlock-protected pending array tracks in-flight messages between produce and flush phases.
-- Delivery report callbacks run on the librdkafka background thread, not the PostgreSQL worker process. These callbacks use fixed 256-byte error buffers (stack-allocated) and never call `palloc` -- they are safe to execute outside the PostgreSQL memory context.
+- Delivery report callbacks run inside `rd_kafka_poll()`/`rd_kafka_flush()` on the worker's own thread (ulak configures no background event callback). They write fixed 256-byte error buffers and never call `palloc` or `ereport`, because an ERROR raised there would jump out through librdkafka's frames.
+- Each synchronous produce (`capture_response = on`) carries its own opaque, so the late report of a message that already timed out can no longer complete the message that is waited for now.
+- When a flush or a synchronous wait times out, messages still in librdkafka's local queue are purged (`rd_kafka_purge(RD_KAFKA_PURGE_F_QUEUE)`) instead of being sent minutes later next to their own retry. A message already in flight may still be written; the retry then duplicates it (at-least-once).
 - The pending array capacity is controlled by `ulak.kafka_batch_capacity`.
 
 ### Delivery Flow
@@ -260,11 +263,11 @@ Retryable errors cause the message to return to `pending` status with an increme
 
 | Parameter | Default | Range | Description |
 |-----------|---------|-------|-------------|
-| `ulak.kafka_delivery_timeout` | 30000 ms | 5000 -- 300000 | Maximum time to wait for broker delivery confirmation per flush cycle. |
+| `ulak.kafka_delivery_timeout` | 30000 ms | 5000 -- 300000 | Maximum time a synchronous dispatch (`capture_response = on`) waits for its delivery report. Also the default librdkafka `message.timeout.ms`. |
 | `ulak.kafka_poll_interval` | 100 ms | 10 -- 1000 | Interval between `rd_kafka_poll()` calls during flush. Controls how frequently delivery reports are collected. |
 | `ulak.kafka_flush_timeout` | 5000 ms | 1000 -- 60000 | Maximum time for the flush phase to complete. If exceeded, unconfirmed messages are marked as failed. |
 | `ulak.kafka_batch_capacity` | 64 | 16 -- 1024 | Maximum number of pending messages tracked between produce and flush phases. Determines the size of the spinlock-protected pending array. |
-| `ulak.kafka_acks` | `"all"` | `0`, `1`, `-1`, `all` | Default acknowledgment level applied when not specified in the endpoint `options`. |
+| `ulak.kafka_acks` | `"all"` | `0`, `1`, `-1`, `all` | Default acknowledgment level applied when not specified in the endpoint `options`. `0` and `1` turn the idempotent producer off. |
 | `ulak.kafka_compression` | `"snappy"` | `none`, `gzip`, `snappy`, `lz4`, `zstd` | Default compression codec applied when not specified in the endpoint `options`. |
 
 All parameters have `PGC_SIGHUP` context -- they can be changed with `ALTER SYSTEM SET` and applied with `SELECT pg_reload_conf()` without restarting PostgreSQL. Workers pick up the new values on their next SIGHUP processing cycle.

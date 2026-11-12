@@ -36,8 +36,8 @@ The background worker will publish the message to the `sensors/temperature` topi
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `port` | number | 1883 | Broker port (1--65535). |
-| `qos` | number | 0 | Quality of Service level: `0` (at-most-once), `1` (at-least-once), `2` (exactly-once). |
-| `client_id` | string | auto-generated | MQTT client identifier. If omitted, auto-generated as `ulak_{pid}_{random}` to avoid session takeover when multiple workers connect to the same broker. |
+| `qos` | number | 1 (`ulak.mqtt_default_qos`) | Quality of Service level: `0` (at-most-once), `1` (at-least-once), `2` (exactly-once). |
+| `client_id` | string | auto-generated | MQTT client identifier. If omitted, auto-generated as `ulak_{pid}_{random}` to avoid session takeover when multiple workers connect to the same broker. A configured id is used as a prefix when `ulak.workers` is greater than 1: each worker connects as `{client_id}_{worker number}` (for example `ulak-sensor-publisher_0`), because the broker disconnects the previous holder of an id on every new connection with it. Wherever the broker authorizes by client id, allow the suffixed ids: a refused connection sends the endpoint's messages to the DLQ, and a topic ACL keyed on the client id (`%c` in a Mosquitto ACL file) makes the broker drop the publishes while still acknowledging them. |
 | `retain` | boolean | `false` | Set the MQTT retain flag on published messages. Retained messages are stored by the broker and delivered to future subscribers. |
 | `username` | string | -- | MQTT authentication username. |
 | `password` | string | -- | MQTT authentication password. |
@@ -89,13 +89,13 @@ MQTT defines three Quality of Service levels that trade throughput for delivery 
 | 1 | At least once | PUBLISH + PUBACK | Broker acknowledges receipt. Message may be delivered more than once. | Yes |
 | 2 | Exactly once | PUBLISH + PUBREC + PUBREL + PUBCOMP | Four-step handshake guarantees exactly-once delivery. Highest latency. | Yes |
 
-**QoS 0** is the fastest option -- the worker publishes the message and flushes the write buffer in a single non-blocking loop iteration. No broker acknowledgment is expected.
+**QoS 0** is the fastest option -- the worker publishes the message and flushes the write buffer in a single non-blocking loop iteration. No broker acknowledgment is expected, so the row is marked `completed` once the PUBLISH has been written, whether or not the broker ever got it: at-most-once, outside the outbox's at-least-once guarantee. Choose it per endpoint with `"qos": 0`, or for all endpoints without a `qos` with `ulak.mqtt_default_qos = 0`, when losing a message is acceptable.
 
 **QoS 1** provides a good balance between reliability and performance. The worker waits for a PUBACK from the broker within the configured timeout (`ulak.mqtt_timeout`).
 
 **QoS 2** provides the strongest guarantee at the cost of additional round trips. Use it when duplicate messages are unacceptable.
 
-The default QoS level is controlled by the `ulak.mqtt_default_qos` GUC parameter (default: 0) and can be overridden per-endpoint via the `qos` config field.
+The default QoS level is controlled by the `ulak.mqtt_default_qos` GUC parameter (default: 1, at-least-once; earlier versions defaulted to 0) and can be overridden per-endpoint via the `qos` config field.
 
 ---
 
@@ -232,11 +232,10 @@ The MQTT dispatcher classifies libmosquitto error codes into permanent and retry
 |------------|---------|
 | `MOSQ_ERR_INVAL` | Invalid arguments to mosquitto function |
 | `MOSQ_ERR_PROTOCOL` | MQTT protocol violation |
-| `MOSQ_ERR_CONN_REFUSED` | Broker refused connection |
+| `MOSQ_ERR_CONN_REFUSED` | Broker refused the connection in its CONNACK for a reason that will not change by itself: bad user name or password, not authorized, unacceptable protocol version, client identifier rejected (MQTT 5 reason codes 0x84-0x87 and 0x8C likewise) |
 | `MOSQ_ERR_AUTH` | Authentication failure |
 | `MOSQ_ERR_ACL_DENIED` | Access control denied |
 | `MOSQ_ERR_PAYLOAD_SIZE` | Payload exceeds broker maximum |
-| `MOSQ_ERR_TLS` | TLS handshake or certificate error |
 | `MOSQ_ERR_NOT_SUPPORTED` | Unsupported feature requested |
 | `MOSQ_ERR_QOS_NOT_SUPPORTED` | Requested QoS level not supported |
 | `MOSQ_ERR_OVERSIZE_PACKET` | MQTT packet exceeds maximum size |
@@ -250,7 +249,9 @@ All other errors are treated as retryable, including:
 - Connection lost or timed out
 - Network I/O errors
 - DNS resolution failures
-- Broker temporarily unavailable
+- Broker temporarily unavailable: a CONNACK refusal such as "server unavailable", "server busy", quota or connection-rate exceeded
+- `MOSQ_ERR_TLS` (TLS failure while connecting or publishing)
+- A connect that gets no CONNACK within `ulak.mqtt_timeout`: the TCP connect, TLS handshake and CONNACK are driven by `mosquitto_loop()` under that deadline (`mosquitto_connect_async`), so an unreachable broker costs `ulak.mqtt_timeout`, not the kernel's TCP connect timeout. The host name lookup itself is still blocking.
 
 Retryable errors cause the message to return to `pending` status with an incremented `retry_count` and a backoff delay calculated from the endpoint retry policy.
 
@@ -261,8 +262,8 @@ Retryable errors cause the message to return to `pending` status with an increme
 | Parameter | Default | Range | Description |
 |-----------|---------|-------|-------------|
 | `ulak.mqtt_keepalive` | 60 s | 10 -- 600 | MQTT keep-alive interval. The client sends PINGREQ to the broker at this interval to maintain the connection. |
-| `ulak.mqtt_timeout` | 5000 ms | 1000 -- 60000 | Timeout for MQTT operations (PUBACK/PUBCOMP wait, loop iterations). |
-| `ulak.mqtt_default_qos` | 0 | 0 -- 2 | Default QoS level applied when not specified in the endpoint config. |
+| `ulak.mqtt_timeout` | 5000 ms | 1000 -- 60000 | Timeout for MQTT operations (connect until CONNACK, PUBACK/PUBCOMP wait, loop iterations). |
+| `ulak.mqtt_default_qos` | 1 | 0 -- 2 | Default QoS level applied when not specified in the endpoint config. `0` (at-most-once) is still available here or per endpoint. |
 | `ulak.mqtt_default_port` | 1883 | 1 -- 65535 | Default broker port applied when not specified in the endpoint config. |
 
 All parameters have `PGC_SIGHUP` context -- they can be changed with `ALTER SYSTEM SET` and applied with `SELECT pg_reload_conf()` without restarting PostgreSQL. Workers pick up the new values on their next SIGHUP processing cycle.

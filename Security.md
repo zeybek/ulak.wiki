@@ -22,6 +22,8 @@ GRANT ulak_monitor TO grafana_user;
 GRANT ulak_admin TO ops_user;
 ```
 
+The roles are cluster-wide and are only created when they do not exist yet. A role that already exists is reused together with its members, and every privilege the installation grants to it reaches them too. Any role with `CREATEROLE` can create `ulak_admin` before the extension is installed, and `ulak_admin` can read endpoint credentials. `CREATE EXTENSION ulak` therefore raises a `WARNING` that names the members of every pre-existing ulak role. Revoke any membership you did not intend.
+
 ### Role Descriptions
 
 | Role | Purpose | Table Access | Function Access |
@@ -125,7 +127,7 @@ SET search_path = pg_catalog, ulak
 
 Server-Side Request Forgery (SSRF) is the primary network-level threat for any extension that makes outbound HTTP requests from within a database. ulak blocks requests to internal and private network addresses by default.
 
-Implementation: `src/dispatchers/http/http_security.c` -- `http_is_internal_url()`
+Implementation: `src/dispatchers/http/http_security.c` -- `http_classify_url_target()` at validation time and `ulak_http_opensocket_guard()` at connect time, both on one range table (`ulak_sockaddr_is_internal()`).
 
 ### Blocked IP Ranges
 
@@ -136,17 +138,25 @@ Implementation: `src/dispatchers/http/http_security.c` -- `http_is_internal_url(
 | `172.16.0.0/12` | RFC 1918 Private | Docker default networks |
 | `192.168.0.0/16` | RFC 1918 Private | Local network hosts |
 | `169.254.0.0/16` | Link-Local | AWS metadata (`169.254.169.254`), Azure IMDS |
-| `0.0.0.0` | Unspecified | Bind-all listeners |
+| `100.64.0.0/10` | Carrier-grade NAT | Shared address space, some cloud internals |
+| `0.0.0.0/8` | "This network" | Linux connects `0.0.0.0` to the local host |
+| `255.255.255.255` | Limited broadcast | -- |
+| `::` | IPv6 Unspecified | Linux connects `::` to `::1` |
 | `::1` | IPv6 Loopback | localhost (IPv6) |
 | `fe80::/10` | IPv6 Link-Local | Neighbor discovery |
-| `fc00::/7` | IPv6 Unique Local | ULA private networks |
-| `fd00::/8` | IPv6 Unique Local | ULA private networks |
+| `fc00::/7` | IPv6 Unique Local | ULA private networks (`fd00::/8` included) |
+| `::ffff:0:0/96` | IPv4-mapped IPv6 | Judged by the IPv4 address it carries |
+| `64:ff9b::/96` | NAT64 well-known prefix (RFC 6052) | Judged by the IPv4 address it carries |
+
+The host name `localhost` is refused as well. IPv6 literals in URLs (`https://[2001:db8::1]/hook`) are accepted when the address is public.
 
 ### DNS Rebinding Protection
 
 String-based URL checks alone are insufficient. An attacker can register a domain (e.g., `evil.169-254-169-254.nip.io`) that resolves to a private IP address, bypassing hostname pattern matching.
 
-ulak resolves every hostname via `getaddrinfo()` and validates the **resolved IP addresses** against the same blocked ranges. If DNS resolution fails entirely, the request is blocked as suspicious.
+ulak resolves every hostname via `getaddrinfo()` and validates the **resolved IP addresses** against the same blocked ranges. Numeric forms such as `2130706433` or `0x7f.1` are resolved to the address they denote, so no hostname pattern matching is needed. When a host does not resolve at all, `create_endpoint()` / `alter_endpoint()` refuse it with "HTTP config URL host could not be resolved" (a typo or a DNS problem, not an internal address). At delivery time an unresolvable `url_suffix` URL is not refused as internal; curl's own lookup then fails and the message is retried.
+
+The validation-time lookup cannot stop a name that resolves to a public address when the endpoint is created and to a private one later. A connect-time guard (`CURLOPT_OPENSOCKETFUNCTION`) therefore checks the address curl actually connects to, for every connection including redirects and OAuth2 token requests.
 
 ```
 URL submitted: https://evil.example.com/steal-metadata
@@ -155,7 +165,7 @@ URL submitted: https://evil.example.com/steal-metadata
   [1] Scheme validation --> only http:// and https:// allowed
         |
         v
-  [2] Hostname string check --> block known private patterns
+  [2] Host check --> block "localhost" and internal address literals
         |
         v
   [3] DNS resolution (getaddrinfo) --> resolve to actual IP(s)
@@ -549,7 +559,9 @@ This guarantees that the payload delivered to the endpoint is identical to what 
 
 ### Payload Size Limit
 
-Message payloads are capped at `ulak.max_payload_size` (default 1 MB). Oversized payloads are rejected before being written to the queue.
+Message payloads are capped at `ulak.max_payload_size` (default 1 MB). Oversized payloads are rejected with SQLSTATE `54000` before anything is written to the queue. Since 0.3.0 every enqueue function applies the limit: `send`, `send_with_options`, `send_batch`, `send_batch_with_priority`, `publish` and `publish_batch` (each payload of a batch is checked). Before 0.3.0 only `send` checked it.
+
+The limit is a `SIGHUP` setting that a session cannot change; the enqueue functions read it through `ulak._limit_setting()`.
 
 ---
 

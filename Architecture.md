@@ -77,18 +77,27 @@ ulak_worker_main(Datum main_arg)
   +-- Unpack: total_workers = (arg >> 16), worker_id = (arg & 0xFFFF)
   +-- ulak_worker_init_libs()        curl_global_init, mosquitto_lib_init, rd_kafka_*
   +-- BackgroundWorkerInitializeConnection(ulak.database, NULL, 0)
+  +-- SetConfigOption(...)           Session: synchronous_commit = local, lock_timeout = 10s
   +-- ulak_register_database()       Register in shmem registry
   +-- ulak_set_target_workers()      Write total_workers to shmem
   +-- ulak_add_worker_pid()          Claim slot, increment generation counter
+  +-- before_shmem_exit(...)         Release the slot on any exit, the error path included
   +-- pqsignal(SIGTERM/SIGHUP)      Install signal handlers
   +-- BackgroundWorkerUnblockSignals()
   +-- ulak_set_worker_started()
   +-- ulak_worker_loop()             >>> Enter main loop <<<
-  +-- ulak_remove_worker_pid()       Release shmem slot
-  +-- ulak_clear_worker()
   +-- ulak_worker_cleanup_libs()     curl_global_cleanup, mosquitto_lib_cleanup
-  +-- proc_exit(0)
+  +-- proc_exit(1)                   Restarted after ulak.worker_restart_delay
 ```
+
+The worker exits with code 1 even after a clean SIGTERM. The postmaster unregisters a background worker that exits with 0, so `pg_terminate_backend()` on a worker used to leave its partition without a worker until the next server restart. With exit code 1 only that worker is restarted, after `ulak.worker_restart_delay`, and nothing is restarted while the server shuts down. The registry slot (PID and latch) is released by a `before_shmem_exit` callback, so a worker that dies through the error path (for example `pg_cancel_backend()` while it waits on its latch) no longer leaves its PID behind, and its replacement registers its latch and gets commit-time wake-ups again.
+
+The worker's SIGTERM handler only sets a flag and the latch. That ends a latch wait, but not a wait for a synchronous standby or for someone else's lock, so the worker session sets two limits right after connecting:
+
+- `synchronous_commit = local`. With `synchronous_standby_names` set and the standby gone, a commit at the server default waits in `SyncRepWaitForLSN()` until the standby answers, and only a backend's own `die()`, a query cancel or postmaster death ends that wait. Heartbeat, release, maintenance and stale-recovery commits used to hang there, and with them `pg_terminate_backend()` and a fast shutdown. `local` still flushes WAL locally. Nothing the worker commits needs standby durability: its bookkeeping is redone after a failover. The claim and results transactions set their own level with `SET LOCAL` (`local` and `off`).
+- `lock_timeout = 10s`. The claim never waits for a row (`SKIP LOCKED`), but result writes, circuit-breaker updates, heartbeats and maintenance can queue behind an open transaction, for example an admin's `UPDATE ulak.endpoints` that is not committed yet. After 10 s the statement fails with `canceling statement due to lock timeout` and the usual error path takes over: the claimed rows go back to `pending`, or a maintenance task is retried at its next interval. A terminated worker or a fast shutdown therefore waits at most that long.
+
+Both are session settings, so a value in `postgresql.conf` or `ALTER DATABASE ... SET` does not change them for the worker, and a reload does not undo them.
 
 ### Main Loop (`ulak_worker_loop`)
 
@@ -112,26 +121,30 @@ while (!got_sigterm):
     +-- One-time: Recover stale processing messages (worker_id=0 only)
     |
     +-- PG_TRY:
-    |     +-- Worker 0 maintenance:
-    |     |     mark_expired_messages()            every iteration
-    |     |     archive_completed_messages()        every 10 iterations
-    |     |     run_periodic_maintenance()          every 60 iterations
+    |     +-- Worker 0 maintenance (each task in its own PG_TRY):
+    |     |     recover_stale_processing_messages() every stale_recovery_timeout
+    |     |     mark_expired_messages()            every 10 poll intervals (5 s)
+    |     |     archive_completed_messages()        every 10 poll intervals (5 s)
+    |     |     run_periodic_maintenance()          every 60 poll intervals (30 s)
     |     |       (DLQ cleanup, event_log cleanup)
     |     |
     |     +-- batch_processor_run()                 all workers: claim+COMMIT, deliver, write+COMMIT
     |     +-- ulak_update_worker_activity()
     |
     +-- PG_CATCH:
-          AbortCurrentTransaction()
+          switch back to the loop's memory context (out of ErrorContext)
+          AbortCurrentTransaction()                    unconditional
           batch_processor_release_claimed()           claimed rows back to pending
           MemoryContextDelete(worker_batch_context)   clean orphaned batch
           dispatcher_cache_destroy() + reinit          purge corrupted state
-          Backoff: 1s normal, 30s after 10 consecutive errors
+          Backoff on the latch: 1s normal, 30s after 10 consecutive errors
 
 dispatcher_cache_destroy()
 ```
 
-Worker 0 is the designated maintenance worker. It handles expiry marking, archival, and cleanup on staggered counters to avoid spending every iteration on housekeeping. All workers -- including worker 0 -- process messages every iteration.
+Worker 0 is the designated maintenance worker. It handles stale recovery, expiry marking, archival, and cleanup. The intervals are measured in time (the times above are for the default `ulak.poll_interval` of 500 ms), not in loop iterations: a busy worker sets its own latch after every full batch, so counting iterations ran maintenance far more often than intended. A task's next run is scheduled before it starts and its errors are caught on their own, so a task that keeps failing logs `Maintenance task <name> failed (non-fatal)` once per interval and does not stop worker 0 from delivering its partition. All workers -- including worker 0 -- process messages every iteration.
+
+The error backoff waits on the latch, so a SIGTERM or the postmaster's death ends it at once.
 
 ---
 
@@ -142,7 +155,7 @@ A worker sleeps in `WaitLatch()` for `ulak.poll_interval`; the poll is the
 safety net, not the normal path. Every API that inserts into `ulak.queue`
 ends up in `ulak._wake_workers(id, ordering_key)` (`src/wake.c`): the sending
 backend records the partition the row hashes to — the same
-`(ordering_key IS NULL ? id : abs(hashtext(ordering_key))) % ulak.workers`
+`(ordering_key IS NULL ? id : abs(hashtext(ordering_key)::bigint)) % ulak.workers`
 formula the claim query uses — and a transaction callback sets that worker's
 latch once the commit is visible. `send()` and `send_with_options()` wake
 exactly one worker; `send_batch()`, `publish()` and the statement-level
@@ -156,9 +169,9 @@ database-wide lock held by every notifying transaction until its commit
 completes, so with many concurrent senders the notifying commits capped at a
 few thousand per second and their latency grew with the client count. The
 latch path has no lock and costs a signal only when the target worker is
-actually asleep. `NOTIFY` is still available for external worker processes that share
-the queue and can only `LISTEN`: set `ulak.wake_notify = on` (throttled
-per session by `ulak.notify_throttle_ms`).
+actually asleep. `NOTIFY` is still available for other processes that can only
+`LISTEN` (a dashboard, say): set `ulak.wake_notify = on` (throttled per session
+by `ulak.notify_throttle_ms`).
 
 ## Message Processing Pipeline
 
@@ -168,14 +181,14 @@ The core of ulak is `batch_processor_run()`. A batch runs in three phases, and n
 2. **deliver** — no transaction: dispatch endpoint by endpoint;
 3. **write** — one transaction: completed/retry/failed updates, DLQ archive, circuit-breaker bookkeeping, `COMMIT`.
 
-Earlier versions kept a single transaction open across all three steps, so an unreachable broker held row locks and an old snapshot for the whole delivery timeout (30 s for Kafka). Now a slow broker costs only that worker's time; other workers keep claiming and completing their partitions, and the claimed rows are visible as `processing` to everyone. If the worker hits an error between claim and write, it puts the rows back to `pending` immediately (`batch_processor_release_claimed()`); only a crash leaves them to stale recovery.
+Earlier versions kept a single transaction open across all three steps, so an unreachable broker held row locks and an old snapshot for the whole delivery timeout (30 s for Kafka). Now a slow broker costs only that worker's time; other workers keep claiming and completing their partitions, and the claimed rows are visible as `processing` to everyone. An error during delivery is charged to the rows it concerns (step 6). Any other error between claim and write makes the worker put the rows back to `pending` immediately (`batch_processor_release_claimed()`); only a crash leaves them to stale recovery.
 
 ### Step-by-Step
 
 **1. Transaction setup**
 
 ```sql
-SET LOCAL synchronous_commit = off;    -- 2-3x faster, safe for at-least-once
+SET LOCAL synchronous_commit = local;  -- claim: on local disk before any delivery
 ```
 
 The isolation level is READ COMMITTED (the PostgreSQL default). REPEATABLE READ was explicitly avoided because it causes `SQLSTATE 40001` serialization failures when multiple workers compete for `FOR UPDATE SKIP LOCKED` on the same rows.
@@ -246,7 +259,10 @@ Circuit breaker check
   |               (cooldown elapsed? --> CAS transition to half_open,
   |                send one probe message, defer the rest)
   |
-  +-- closed/half_open? --> continue
+  +-- half_open? --> probe deadline not passed: revert all to pending (5 s)
+  |                  deadline passed: CAS, send one new probe, defer the rest
+  |
+  +-- closed? --> continue
         |
         +-- get_or_create_dispatcher(endpoint_id, protocol, config)
         |     (hash table lookup, config invalidation via hash_any)
@@ -256,7 +272,8 @@ Circuit breaker check
         |
         +-- Batch mode? (supports_batch && !capture_response)
         |     |
-        |     +-- Phase 1: produce() or produce_ex() all messages (non-blocking)
+        |     +-- Rows with headers/metadata and no produce_ex: dispatch_ex() one by one
+        |     +-- Phase 1: produce() or produce_ex() all other messages (non-blocking)
         |     +-- Phase 2: flush(timeout_ms) --> wait for delivery confirmations
         |     +-- Phase 3: Match failed_ids to message batch
         |
@@ -266,6 +283,10 @@ Circuit breaker check
 ```
 
 Between endpoint groups, and between the requests of a synchronous group, the worker refreshes `processing_started_at` of its in-flight rows once a quarter of `ulak.stale_recovery_timeout` has passed (a short heartbeat transaction), so a long batch is never mistaken for a stale one.
+
+An ERROR raised while one endpoint group is delivered (by a dispatcher, its library glue or the endpoint config) is caught for that group. The outcomes already recorded are kept. The rows the error belongs to get `[RETRYABLE] Delivery error: <message>` and go through the normal retry, backoff and DLQ path: the row being produced or dispatched, or the whole group when the dispatcher cannot be built or the flush raises. Rows not yet attempted go back to `pending` with no retry charged, the endpoint's cached dispatcher is dropped, and the next group goes on. A query cancel is not charged to any row: it unwinds to the worker loop, which releases the batch. Before this, any such error released the whole batch with no retry charged, so a deterministic error re-sent the rows that had already been delivered on every cycle and never reached the DLQ.
+
+HTTP has no `produce_ex`, so in batch mode a row that carries `queue.headers` or `metadata` (`url_suffix`, `timeout`) is sent through `dispatch_ex()` before the batch. It used to be posted to the base URL without them.
 
 **7. Status update (batch UPDATEs)**
 
@@ -415,16 +436,13 @@ Even with modulo partitioning, `FOR UPDATE ... SKIP LOCKED` provides a safety ne
 
 The worker explicitly uses READ COMMITTED (not REPEATABLE READ). With REPEATABLE READ, PostgreSQL raises `SQLSTATE 40001` (serialization failure) when two transactions both attempt `SELECT FOR UPDATE SKIP LOCKED` and their snapshots conflict. READ COMMITTED avoids this entirely: each statement sees the latest committed data.
 
-### synchronous_commit = off
+### synchronous_commit
 
-```sql
-SET LOCAL synchronous_commit = off;
-```
+The two worker transactions use different settings on purpose.
 
-Worker transactions do not wait for WAL flush. This yields 2-3x faster writes. It is safe because:
-- ulak provides **at-least-once** delivery semantics.
-- If the server crashes before WAL flush, messages revert to `pending` and are re-dispatched.
-- The worst case is a duplicate delivery, which consumers should handle idempotently.
+The **claim** transaction sets `synchronous_commit = local`, even when the server default is `off`. Flushing its commit record also flushes every earlier WAL record, including the commit of the transaction that enqueued the message. A sender that committed asynchronously (`ulak.enable_fast_mode()`, or a server running with `synchronous_commit = off`) is therefore on disk before anything is delivered. Without that, a crash could lose the business transaction after its message had already reached the broker. It is `local` and not `on` so that a claim never waits for a synchronous standby: a standby outage does not stall delivery, and a worker is not stuck in a replication wait at shutdown. A failover can still lose an asynchronously committed sender, as with any asynchronous commit. An empty claim writes no transaction id, so the flush costs one per non-empty batch.
+
+The **results** transaction sets `synchronous_commit = off`. Losing it in a crash leaves the rows in `processing`; stale recovery returns them to `pending` and they are delivered again, which at-least-once delivery allows (consumers de-duplicate on `webhook-id` / message id).
 
 ---
 

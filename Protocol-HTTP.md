@@ -95,7 +95,7 @@ The second argument to `create_endpoint` is the protocol name (`'http'`), and th
 | `tls_pinned_public_key` | string | -- | Certificate pin in `sha256//base64hash=` format. Rejects connections if the server certificate does not match. |
 | `proxy` | object | -- | Proxy configuration. See [Proxy Support](#proxy-support). |
 | `auto_disable_on_gone` | boolean | `false` | Automatically disable the endpoint when an HTTP 410 Gone response is received. |
-| `rate_limit` | number | -- | Maximum requests per second for this endpoint (token bucket in shared memory). Messages that exceed the limit are deferred by roughly one token interval (100 ms – 60 s) instead of being re-fetched on every poll. |
+| `rate_limit` | number or object | -- | Maximum delivery rate for this endpoint (token bucket in shared memory, shared by all workers). A number is requests per second and may be fractional: `0.5` is one request every 2 s. The object form `{"limit": N, "interval": "second" \| "minute" \| "hour", "burst": N}` sets a rate per interval and an optional burst. Without `burst` the bucket holds one second's worth of tokens and never less than one, so `{"limit": 30, "interval": "minute"}` delivers one message every 2 s. A rate of 0 or less means no limit. Messages that exceed the limit are deferred by roughly one token interval (100 ms – 60 s) instead of being re-fetched on every poll. |
 
 Unknown configuration keys are rejected with an error listing all valid keys. This prevents silent misconfiguration from typos.
 
@@ -157,12 +157,13 @@ Implements the OAuth2 client-credentials flow. Tokens are fetched synchronously 
 
 | Behavior | Detail |
 |----------|--------|
-| Token caching | Cached per-worker with a 60-second safety buffer before expiry |
+| Token caching | Cached per-worker with a 60-second safety buffer before expiry; a token with `expires_in` under 120 seconds is kept for half its lifetime |
 | Token URL validation | SSRF check applied to `token_url` |
 | Token URL TLS | Always `SSL_VERIFYPEER=1`, `SSL_VERIFYHOST=2` |
 | Token URL redirects | Disabled |
 | Token URL timeout | 10 seconds |
 | Response size cap | 64 KB maximum |
+| Failed fetch | Any non-200 reply, a reply that is not JSON (for example form-encoded), or one without `access_token` fails the message as `[RETRYABLE] HTTP auth failed`. For the next 10 seconds the worker fails further messages of that endpoint the same way without calling the token endpoint again, so an unreachable identity provider costs one timeout per worker, not one per message. |
 | Token invalidation | Automatic on HTTP 401; token zeroed with `explicit_bzero()` and re-fetched |
 | POST body | Zeroed immediately after token request completes |
 | Response data | Zeroed before freeing regardless of outcome |
@@ -344,6 +345,10 @@ Resulting HTTP body:
 }
 ```
 
+The request's default `Content-Type` is `application/cloudevents+json`, the media type the CloudEvents HTTP binding requires for structured mode (a receiver that sees `application/json` reads the request as a binary-mode event). Binary mode and plain requests keep `application/json`.
+
+The CloudEvents `id` is `msg_<queue row id>`, unique within one database. The spec makes `source` + `id` the unique pair, so installations that publish to the same receiver should each set their own `ulak.cloudevents_source`.
+
 > **Note:** When both CloudEvents and webhook signing are enabled, the payload is wrapped first (structured mode), then the signature is computed over the final payload. This ensures the receiver can verify the signature against the body it receives.
 
 ---
@@ -442,9 +447,10 @@ Batch mode features:
 |---------|--------|
 | HTTP/2 multiplexing | Enabled via `ulak.http_enable_pipelining` (default `true`). Multiple requests share a single TCP connection. |
 | Connection pooling | Per-host and total connection limits prevent resource exhaustion. |
-| Capacity | Configurable via `ulak.http_batch_capacity` (default 200, max 1000). |
+| Capacity | Initial size of the pending-request array, `ulak.http_batch_capacity` (default 200); it grows when a batch (`ulak.batch_size`) has more rows for the endpoint. |
 | Timeout | Configurable via `ulak.http_flush_timeout` (default 30000ms). Uses `CLOCK_MONOTONIC` for accurate wall-clock timing. |
-| Retry-After | Not parsed in batch mode. Batch prioritizes throughput; per-request `Retry-After` is only available in sync mode. |
+| Retry-After | Parsed for 429 and 503, as in sync mode, and used as the delay before the next attempt. |
+| Per-message headers / metadata | A row with `headers` or `metadata` is sent on its own through `dispatch_ex` right after the batch, so its headers, `timeout` and `url_suffix` apply. |
 
 ---
 
@@ -490,10 +496,11 @@ The HTTP dispatcher classifies response status codes into distinct categories th
 | Status | Behavior | Error Prefix | Notes |
 |--------|----------|--------------|-------|
 | 200-299 | Success | -- | Message marked as `completed`. |
-| 429 | Rate limited | `[RETRYABLE]` | `Retry-After` header parsed (sync mode only). |
+| 429 | Rate limited | `[RETRYABLE]` | `Retry-After` (delay-seconds, 1..86400) sets the next attempt, in batch and sync mode. |
+| 408, 425 | Request Timeout, Too Early | `[RETRYABLE]` | Transient by definition; retried with the endpoint's backoff. |
 | 410 | Gone | `[PERMANENT][DISABLE]` | Endpoint auto-disabled if `auto_disable_on_gone` is set. Message sent to DLQ. |
 | 400-499 (other) | Client error | `[PERMANENT]` | No retry. Message sent to DLQ after max retries. |
-| 500-599 | Server error | `[RETRYABLE]` | `Retry-After` header parsed for 503 (sync mode only). |
+| 500-599 | Server error | `[RETRYABLE]` | `Retry-After` honoured for 503, in batch and sync mode. |
 | Network/DNS errors | Connection failure | `[RETRYABLE]` | Includes timeouts, DNS failures, TLS errors. |
 | Proxy errors | Proxy failure | `[RETRYABLE]` or `[PERMANENT]` | DNS resolution failures are retryable; handshake/auth failures are permanent. |
 
@@ -503,28 +510,21 @@ The `[RETRYABLE]` prefix causes the message to return to `pending` status with `
 
 ## Per-Message Overrides (dispatch_ex)
 
-The extended dispatch path (`dispatch_ex`) supports per-message header overrides and metadata. These are set via the `headers` and `metadata` columns on the `ulak.queue` table, typically populated through `send_with_options()`.
+The extended dispatch path (`dispatch_ex`) supports per-message header overrides and metadata. These are set via the `headers` and `metadata` columns on the `ulak.queue` table: an administrator's `INSERT`, and replay or redrive, which carry them over from the original row. `send_with_options()` does not take them. A row that has either column set is always dispatched through `dispatch_ex`, also when the endpoint otherwise runs in batch mode.
 
 ### Header Overrides
 
 Per-message headers are provided as a JSONB object. They override endpoint-level headers with the same key name:
 
 ```sql
-SELECT ulak.send_with_options(
-  'my-webhook',
-  '{"event": "order.created"}'::jsonb,
-  5,           -- priority
-  NULL,        -- scheduled_at
-  NULL,        -- idempotency_key
-  NULL,        -- correlation_id
-  NULL,        -- expires_at
-  NULL         -- ordering_key
-);
+INSERT INTO ulak.queue (endpoint_id, payload, headers, metadata)
+SELECT id, '{"event": "order.created"}', '{"X-Tenant": "acme"}', '{"url_suffix": "orders/123"}'
+FROM ulak.endpoints WHERE name = 'my-webhook';
 ```
 
 When per-message headers are present, the merge logic is:
 
-1. Start with default `Content-Type: application/json`.
+1. Start with the default `Content-Type` (`application/json`, or `application/cloudevents+json` in structured CloudEvents mode).
 2. Add endpoint-level headers, skipping any that are overridden by per-message headers.
 3. Add per-message headers (these win on conflicts).
 
@@ -536,8 +536,8 @@ The `metadata` JSONB column supports two special keys:
 
 | Key | Type | Description |
 |-----|------|-------------|
-| `timeout` | number | Override the request timeout (in seconds) for this specific message. |
-| `url_suffix` | string | Append a path suffix to the endpoint's base URL. SSRF-protected: suffixes containing `://` or `@` are rejected, and the concatenated URL is validated against the internal IP blocklist. |
+| `timeout` | number | Override the request timeout (in seconds) for this specific message, clamped to 1..300. |
+| `url_suffix` | string | Append a path suffix to the endpoint's base URL, with exactly one `/` between them (`https://api.example.com/hooks/` + `orders/1` and `https://api.example.com/hooks` + `/orders/1` both give `https://api.example.com/hooks/orders/1`). Suffixes containing `://` or `@` are rejected, the joined URL must keep the endpoint's scheme, host and port, and it is checked against the internal IP blocklist; a rejected suffix fails the message as `[PERMANENT]`. |
 
 Example metadata usage:
 
@@ -629,7 +629,7 @@ All HTTP-related GUC parameters. Changes take effect after `SELECT pg_reload_con
 | `ulak.http_ssl_verify_peer` | `true` | -- | Verify the server SSL/TLS certificate against the CA bundle. |
 | `ulak.http_ssl_verify_host` | `true` | -- | Verify that the certificate CN/SAN matches the target hostname. |
 | `ulak.http_allow_internal_urls` | `false` | -- | Allow requests to private/loopback addresses. **Superuser only** (`PGC_SUSET`). Disables SSRF protection. |
-| `ulak.http_batch_capacity` | `200` | 1-1000 | Maximum pending requests in the batch buffer per endpoint. |
+| `ulak.http_batch_capacity` | `200` | 1-1000 | Initial size of the per-endpoint pending-request array; it grows when a batch holds more rows for the endpoint. |
 | `ulak.http_max_connections_per_host` | `10` | 1-100 | Maximum concurrent connections to a single host (`CURLMOPT_MAX_HOST_CONNECTIONS`). |
 | `ulak.http_max_total_connections` | `25` | 1-200 | Maximum total concurrent connections across all hosts (`CURLMOPT_MAX_TOTAL_CONNECTIONS`). |
 | `ulak.http_flush_timeout` | `30000` | 1000-300000 | Maximum time in milliseconds to wait for batch flush completion. |

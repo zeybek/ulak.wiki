@@ -228,6 +228,8 @@ For mutual TLS (mTLS), add the client certificate and key:
 }
 ```
 
+The server certificate is verified against `tls_ca_cert`, or the system trust store when it is not set, and must match `host`: the dispatcher sends `host` as SNI and checks it against the certificate's DNS names (or IP addresses, when `host` is an IP literal). hiredis on its own checks only the chain, so earlier versions accepted any certificate from a trusted CA. The TLS handshake is bounded by `connect_timeout`, like the TCP connect.
+
 The TLS private key is zeroed with `explicit_bzero()` during dispatcher cleanup. See [Security](Security) for the full credential lifecycle.
 
 ---
@@ -324,8 +326,6 @@ The Redis dispatcher classifies hiredis error responses into permanent and retry
 | `NOAUTH` | Authentication required but no credentials provided |
 | `NOPERM` | ACL permission denied for the command or key |
 | `WRONGTYPE` | Key exists but is not a stream type |
-| `OOM` | Redis out-of-memory (maxmemory reached, no eviction policy allows freeing) |
-| `READONLY` | Write command sent to a read-only replica |
 
 ### Retryable Errors
 
@@ -335,6 +335,8 @@ All other errors are treated as retryable, including:
 - Network timeouts
 - `LOADING` (Redis is loading the dataset from disk)
 - `CLUSTERDOWN` (cluster is unavailable)
+- `OOM` (maxmemory reached; clears once keys are evicted, expire or a stream is trimmed)
+- `READONLY` (the node became a replica, typically after a failover). The dispatcher also drops the connection and the cached address, so the next attempt resolves the host again and reaches the new primary.
 - Temporary I/O errors
 
 Retryable errors cause the message to return to `pending` status with an incremented `retry_count` and a backoff delay calculated from the endpoint retry policy.

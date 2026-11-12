@@ -44,9 +44,9 @@ The background worker publishes the message to the default exchange with routing
 | `password` | string | `"guest"` | SASL PLAIN authentication password. |
 | `exchange_type` | string | -- | Exchange type hint for documentation/validation: `direct`, `fanout`, `topic`, or `headers`. Does not declare the exchange -- it must already exist on the broker. |
 | `persistent` | boolean | `true` | Set `delivery_mode = 2` (persistent). Messages survive broker restarts when published to a durable queue. |
-| `mandatory` | boolean | `false` | Require the message to be routed to at least one queue. Unroutable messages trigger a `basic.return` from the broker. |
+| `mandatory` | boolean | `false` | Require the message to be routed to at least one queue. An unroutable message comes back as a `basic.return` (for example `312 NO_ROUTE`), which fails the message as retryable instead of letting the `basic.ack` that follows it mark it delivered. |
 | `heartbeat` | number | 60 | AMQP heartbeat interval in seconds (0--600). Set to `0` to disable heartbeats. |
-| `frame_max` | number | 131072 | Maximum AMQP frame size in bytes (4096--2097152). Default is 128 KB. |
+| `frame_max` | number | 131072 | Maximum AMQP frame size in bytes (4096--2097152, checked at validation like `ulak.amqp_frame_max`). Default is 128 KB. |
 | `tls` | boolean | `false` | Enable TLS encryption. |
 | `tls_ca_cert` | string | -- | Path to CA certificate for verifying the broker. |
 | `tls_cert` | string | -- | Path to client certificate for mutual TLS (mTLS). |
@@ -129,6 +129,10 @@ Publisher confirms are auto-enabled on every AMQP connection via `amqp_confirm_s
 
 The dispatcher reads confirm frames via `amqp_simple_wait_frame_noblock()` with a 10ms poll interval. Each frame is matched against the pending message array by delivery tag. NACK'd messages are marked as failed with the error `"Message NACK'd by broker"`.
 
+With `mandatory: true`, RabbitMQ answers an unroutable publish with `basic.return` and then `basic.ack` for the same delivery tag, return first. The dispatcher reads the returned message, matches it to its pending entry by `message_id`, and fails it with `"AMQP message returned by broker: <code> <text>"` (retryable, so a binding created later still gets the message), so the ack that follows no longer counts as a delivery.
+
+Synchronous broker calls on the channel (`channel.open`, `confirm.select`) are bounded by `ulak.amqp_connection_timeout` through `amqp_set_rpc_timeout`; librabbitmq waits for them forever by default.
+
 If the connection or channel closes unexpectedly during confirm processing, all unconfirmed messages are treated as retryable failures.
 
 ---
@@ -143,7 +147,7 @@ The AMQP dispatcher automatically sets these properties on every published messa
 | `delivery_mode` | `2` (persistent) or `1` (transient) | Controlled by the `persistent` config field (default: `true`). |
 | `timestamp` | Current Unix timestamp | Set at publish time via `time(NULL)`. |
 | `app_id` | `ulak` | Identifies the publishing application. |
-| `message_id` | `pgx-{delivery_tag}` | Unique per-message identifier derived from the AMQP delivery tag. |
+| `message_id` | `msg_{queue row id}` | The `ulak.queue` row id, the same value as the HTTP `webhook-id`: unique per message within a database and identical across retries. (Earlier versions sent `pgx-{delivery_tag}`, which restarted at 1 on every connection.) |
 
 These properties are set in the `amqp_basic_properties_t` struct before each `amqp_basic_publish()` call. They cannot be overridden via endpoint configuration.
 

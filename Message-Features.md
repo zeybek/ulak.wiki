@@ -227,7 +227,7 @@ Batch operations check backpressure before inserting. The entire batch is reject
 
 ## Fast Mode
 
-Enable fast mode for the current transaction to get approximately 2-3x faster writes at the cost of up to 600ms of WAL data loss on a server crash. This is safe for ulak's at-least-once delivery model because messages are idempotent.
+Enable fast mode for the current transaction to get approximately 2-3x faster writes. The price is durability: a server crash can lose the transactions that committed in the last three `wal_writer_delay` intervals (about 600 ms with the default 200 ms) [source: postgresql.org/docs/current/wal-async-commit.html]. The outbox stays consistent because the message and the business rows of its transaction are lost together, and because a worker delivers a message only after its own claim transaction has been flushed to local disk, which flushes the sending transaction first: after a crash of this server, no message is delivered for a transaction that was lost. A failover to a standby can still lose a fast-mode transaction, as with any asynchronous commit, so on a replicated primary use fast mode only where that is acceptable.
 
 ```sql
 SELECT ulak.enable_fast_mode();
@@ -236,7 +236,7 @@ SELECT ulak.send('webhook', '{"data": 1}'::jsonb);
 SELECT ulak.send('webhook', '{"data": 2}'::jsonb);
 ```
 
-Under the hood, this sets `SET LOCAL synchronous_commit = off`, which is scoped to the current transaction. Background workers already use this setting internally.
+Under the hood, this sets `SET LOCAL synchronous_commit = off`, which is scoped to the current transaction. Workers use the same setting only for their result bookkeeping, never for the claim (see [Architecture](Architecture#synchronous_commit)).
 
 ---
 

@@ -27,15 +27,19 @@ Each endpoint has an independent circuit breaker that prevents workers from wast
 |-------|----------|
 | **CLOSED** | Normal operation. Messages are dispatched to the endpoint. The failure counter increments on each dispatch failure and resets to 0 on any success. When `circuit_failure_count >= ulak.circuit_breaker_threshold`, the circuit transitions to OPEN. |
 | **OPEN** | All messages for this endpoint are deferred back to `pending` status with a 10-second retry delay. No dispatch attempts are made. After the cooldown period elapses (tracked via `circuit_half_open_at = opened_at + cooldown`), the next worker to claim messages transitions the circuit to HALF_OPEN. |
-| **HALF_OPEN** | A single probe message is dispatched while all other messages for the endpoint are deferred with a 5-second retry delay. If the probe succeeds, the circuit returns to CLOSED with failure count reset. If it fails, the circuit returns to OPEN with a fresh cooldown timer. |
+| **HALF_OPEN** | A single probe message is dispatched while all other messages for the endpoint are deferred with a 5-second retry delay, by every worker, for as long as the probe is out. If the probe succeeds, the circuit returns to CLOSED with failure count reset. If it fails, the circuit returns to OPEN with a fresh cooldown timer. While HALF_OPEN, `circuit_half_open_at` is the probe deadline (`NOW() + ulak.circuit_breaker_cooldown`, set by the worker that took the probe). If it passes with no result (the probe was rate limited, or its worker died), the next worker to claim messages sends a new probe, so the circuit cannot stay HALF_OPEN forever. |
 
 ### CAS-Style Transition
 
-The OPEN-to-HALF_OPEN transition uses a compare-and-swap UPDATE:
+Taking the probe uses a compare-and-swap UPDATE, from OPEN once the cooldown is over or from HALF_OPEN once the probe deadline has passed:
 
 ```sql
-UPDATE ulak.endpoints SET circuit_state = 'half_open'
-WHERE id = $1 AND circuit_state = 'open';
+UPDATE ulak.endpoints SET circuit_state = 'half_open',
+       circuit_half_open_at = NOW() + make_interval(secs => <cooldown>)
+WHERE id = $1
+  AND ((circuit_state = 'open' AND circuit_half_open_at <= NOW())
+    OR (circuit_state = 'half_open'
+        AND (circuit_half_open_at IS NULL OR circuit_half_open_at <= NOW())));
 ```
 
 Only the worker whose UPDATE affects a row wins the transition and sends the probe. All other workers see `SPI_processed == 0` and defer their messages.
@@ -156,7 +160,7 @@ These GUCs provide system-wide defaults. Per-endpoint `retry_policy` JSON overri
 
 ### HTTP Retry-After Header
 
-When an HTTP endpoint returns a `429 Too Many Requests` or `503 Service Unavailable` response with a `Retry-After` header, the server-specified delay overrides the calculated backoff delay. The value is capped at 86400 seconds (24 hours) to prevent abuse. This applies to sync dispatch mode only; batch mode does not parse per-request `Retry-After` headers.
+When an HTTP endpoint returns a `429 Too Many Requests` or `503 Service Unavailable` response with a `Retry-After` header, the server-specified delay overrides the calculated backoff delay. The value must be a number of seconds (an HTTP-date is ignored) and is accepted up to 86400 seconds (24 hours). This applies to both HTTP paths: the sync path (`capture_response = on`, per-message headers or metadata) and the batch path, which carries the delay to the worker in the error text (`[RETRYABLE] [RETRY_AFTER=30] HTTP 429`).
 
 ---
 
@@ -250,7 +254,7 @@ Applications should catch this error and implement client-side backoff.
 
 If a worker process crashes or a database connection drops while messages are in `processing` status, those messages become "stale" -- they will never be completed because no worker is working on them.
 
-Stale recovery is the safety net for crashes and immediate shutdowns only. The worker claims a batch in a committed transaction before delivering it, so an error raised during delivery or while writing results does not wait for the timeout: the worker returns those rows to `pending` itself (`batch_processor_release_claimed()`). A graceful stop (`SIGTERM`, `pg_ctl restart`) finishes the batch in flight first.
+Stale recovery is the safety net for crashes and immediate shutdowns only. The worker claims a batch in a committed transaction before delivering it, so an error does not wait for the timeout. An error raised while delivering to one endpoint is charged as a retryable failure to the rows it concerns, and the outcomes already known are written. An error elsewhere between claim and write makes the worker return the rows to `pending` itself (`batch_processor_release_claimed()`). A graceful stop (`SIGTERM`, `pg_ctl restart`) finishes the batch in flight first.
 
 Because the claim is committed, stale recovery could in principle hand a row to another worker while the first one is still delivering it. The worker therefore refreshes `processing_started_at` of its in-flight rows (a short heartbeat transaction between endpoint groups and between synchronous deliveries) once a quarter of `stale_recovery_timeout` has passed; keep every endpoint timeout well below `stale_recovery_timeout`, since a single flush or request cannot be interrupted for a heartbeat. Result updates are additionally guarded with `status = 'processing'`, so a row that was recovered and re-claimed meanwhile is never overwritten by the late result of its previous owner.
 
@@ -258,17 +262,28 @@ ulak recovers stale messages in two ways:
 
 1. **Startup recovery (one-time):** When worker 0 starts, it resets all messages that have been in `processing` status longer than `stale_recovery_timeout`. This handles the case where the entire server restarted.
 
-2. **Continuous recovery (periodic):** Worker 0 periodically checks for stale `processing` messages and reverts them to `pending` with `next_retry_at = NOW()` for immediate re-processing. The `retry_count` is incremented and the `last_error` is set to indicate recovery.
+2. **Continuous recovery (periodic):** Worker 0 checks for stale `processing` messages every `stale_recovery_timeout` seconds and reverts them to `pending` with `next_retry_at = NOW()` for immediate re-processing. The `retry_count` is incremented and the `last_error` is set to indicate recovery.
 
-Recovery SQL:
+Each recovery counts as an attempt. A message whose `retry_count + 1` reaches `max_retries` (the endpoint's `retry_policy.max_retries`, otherwise `ulak.default_max_retries`) is marked `failed` and archived to the DLQ with `last_error` ending in `max retries reached`, instead of being delivered again. A payload that crashes the worker therefore reaches the DLQ after `max_retries` crashes. Before, it went through recovery forever. Rows locked by a worker that is writing their outcome right now are skipped and looked at again in the next round.
+
+Recovery SQL (simplified):
 
 ```sql
-UPDATE ulak.queue SET status = 'pending',
-  retry_count = retry_count + 1,
-  last_error = 'Recovered from stale processing state',
+WITH stale AS (
+  SELECT q.id, q.retry_count + 1 AS retry_count,
+         q.retry_count + 1 >= COALESCE(<retry_policy.max_retries>, <ulak.default_max_retries>) AS exhausted
+  FROM ulak.queue q JOIN ulak.endpoints e ON e.id = q.endpoint_id
+  WHERE q.status = 'processing'
+    AND q.processing_started_at < NOW() - (timeout || ' seconds')::interval
+  FOR UPDATE OF q SKIP LOCKED)
+UPDATE ulak.queue q SET
+  status = CASE WHEN s.exhausted THEN 'failed' ELSE 'pending' END,
+  retry_count = s.retry_count,
+  last_error = 'Recovered from stale processing state (...)',  -- ', max retries reached' when exhausted
   next_retry_at = NOW()
-WHERE status = 'processing'
-  AND processing_started_at < NOW() - (timeout || ' seconds')::interval;
+FROM stale s WHERE q.id = s.id AND q.status = 'processing'
+RETURNING q.id, s.exhausted;
+-- then ulak.archive_single_to_dlq(id) for every exhausted row
 ```
 
 ### Configuration

@@ -232,7 +232,7 @@ For JetStream mode, the dispatcher automatically sets:
 
 | Header | Value | Purpose |
 |--------|-------|---------|
-| `Nats-Msg-Id` | Queue message row ID (as string) | JetStream server-side deduplication |
+| `Nats-Msg-Id` | `ulak-<system identifier>-<database oid>-<queue row id>` | JetStream server-side deduplication |
 
 The `Nats-Msg-Id` header is only set when `jetstream` is `true` and the message ID is greater than 0.
 
@@ -240,11 +240,11 @@ The `Nats-Msg-Id` header is only set when `jetstream` is `true` and the message 
 
 ## JetStream Deduplication
 
-When publishing to JetStream, the dispatcher sets the `Nats-Msg-Id` header to the PostgreSQL queue row ID. The JetStream server uses this header for server-side deduplication within the stream's deduplication window.
+When publishing to JetStream, the dispatcher sets the `Nats-Msg-Id` header from the PostgreSQL queue row ID, prefixed with the cluster's system identifier and the database OID. The JetStream server uses this header for server-side deduplication within the stream's deduplication window. Row ids alone repeat across databases, and JetStream answers a repeat inside the window with `Duplicate = true`, which ulak counts as delivered: without the prefix, two ulak databases publishing into one stream would lose each other's messages. The prefix is stable across retries and failover (a physical replica keeps the system identifier).
 
 ### How It Works
 
-1. The dispatcher sets `Nats-Msg-Id` to the message queue ID (e.g., `"42"`).
+1. The dispatcher sets `Nats-Msg-Id` for the message (e.g., `"ulak-7431178712345678901-16384-42"` for row 42).
 2. If the same message is retried (e.g., after a timeout), it carries the same `Nats-Msg-Id`.
 3. The JetStream server detects the duplicate and returns a `jsPubAck` with `Duplicate = true`.
 4. The dispatcher captures the duplicate flag in the `DispatchResult` (`nats_js_duplicate`).
@@ -337,7 +337,7 @@ The NATS dispatcher classifies cnats status codes and JetStream error codes into
 | Error Code | Name | Meaning |
 |------------|------|---------|
 | 10059 | `JSStreamNotFoundErr` | Target stream does not exist |
-| 10076 | `JSNotEnabledErr` | JetStream is not enabled on the server |
+| 10076 | `JSNotEnabledErr` | JetStream is not enabled on the server (except when it stands for "no responders", see below) |
 | 10003 | `JSBadRequestErr` | Malformed JetStream request |
 | 10025 | `JSStreamNameExistErr` | Stream name conflict |
 
@@ -345,6 +345,7 @@ The NATS dispatcher classifies cnats status codes and JetStream error codes into
 
 All other errors are treated as retryable, including:
 
+- `NATS_NO_RESPONDERS` -- No stream captures the subject (or JetStream is not running). A synchronous publish (`capture_response = on`) receives it from cnats as `JSNotEnabledErr` (10076), the async batch path with no JetStream code; both are retryable, so the row waits for the stream to be created instead of going to the DLQ on one path and being retried on the other
 - `NATS_TIMEOUT` -- Operation timed out
 - `NATS_CONNECTION_CLOSED` -- Connection permanently closed
 - `NATS_CONNECTION_DISCONNECTED` -- Temporary disconnect

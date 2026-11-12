@@ -242,11 +242,51 @@ Check the result with `SELECT extversion FROM pg_extension WHERE extname = 'ulak
 The old SQL surface keeps working against the new library between steps 2 and 3,
 so the worker does not have to be stopped.
 
+### Notable changes when upgrading to 0.3.0
+
+- `send_with_options()`, `send_batch()`, `send_batch_with_priority()`, `publish()`
+  and `publish_batch()` reject a payload larger than `ulak.max_payload_size`
+  (SQLSTATE `54000`), as `send()` already did, and `send_batch()` /
+  `send_batch_with_priority()` count every row against `ulak.max_queue_size`
+  (SQLSTATE `53400`).
+- Stale recovery charges a retry to a row found stuck in `processing`, and the
+  row moves to the DLQ once its retries are used up.
+- A worker ended with `pg_terminate_backend()` is restarted after
+  `ulak.worker_restart_delay`.
+- Worker sessions run with `synchronous_commit = local` and `lock_timeout = 10s`:
+  they never wait for a synchronous standby, and a worker write that waits more
+  than 10 s for another session's lock is abandoned and retried later.
+- HTTP `408` and `425` responses are retried instead of going to the DLQ.
+- MQTT endpoints without `qos` publish with QoS 1: a row completes only after the
+  broker's PUBACK, and a subscriber can receive a message twice. Set
+  `ulak.mqtt_default_qos = 0` (or `qos` on the endpoint) to keep QoS 0.
+- With `ulak.workers` greater than 1, a configured MQTT `client_id` gets the
+  worker number appended (`sensors_0`, `sensors_1`, ...). Allow these ids on the
+  broker before upgrading wherever it authorizes by client id: a connection
+  refused as not authorized (for example a Mosquitto dynamic-security client
+  bound to one id) sends the endpoint's messages to the DLQ, AWS IoT policies
+  that name client ids need the new ids too, and a topic ACL keyed on the client
+  id (`%c` in a Mosquitto ACL file) makes the broker drop the publishes while
+  still acknowledging them, so they are lost without an error.
+- MQTT connection refusals that clear by themselves (server unavailable, busy,
+  quota) are retried.
+- AMQP: a mandatory publish that the broker returns as unroutable is retried
+  instead of completing, and the `message_id` property is `msg_<queue id>`.
+- NATS: `Nats-Msg-Id` is `ulak-<system identifier>-<database oid>-<queue id>`, so
+  JetStream does not match a retry made after the upgrade with an attempt made
+  before it. A publish to a subject that no stream captures is retried on every
+  path.
+- Redis: TLS connections require the server certificate to match the configured
+  host (name or IP address), and `OOM` / `READONLY` replies are retried.
+- Kafka: `message.timeout.ms` defaults to `ulak.kafka_delivery_timeout`, and
+  `acks` `0` or `1` turns the idempotent producer off unless the endpoint
+  enables it.
+
 ### Notable changes when upgrading to 0.2.0
 
 - Workers are woken through shared memory when a sending transaction commits;
-  the insert trigger no longer issues `NOTIFY ulak_new_msg`. If external worker
-  processes that `LISTEN` share the queue, set `ulak.wake_notify = on`.
+  the insert trigger no longer issues `NOTIFY ulak_new_msg`. If another process
+  relies on `LISTEN ulak_new_msg` (a dashboard, say), set `ulak.wake_notify = on`.
 - A message can now be sent inside `PREPARE TRANSACTION`.
 - A batch is claimed in its own transaction before delivery: rows show as
   `processing` while a broker is being called, and no worker holds row locks

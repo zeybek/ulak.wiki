@@ -13,7 +13,7 @@ These parameters control background worker processes. Both require a **server re
 | Parameter | Type | Default | Range | Context | Description |
 |-----------|------|---------|-------|---------|-------------|
 | `ulak.workers` | int | 4 | 1-32 | POSTMASTER | Number of background worker processes |
-| `ulak.worker_restart_delay` | int | 5s | 1-300 | POSTMASTER | Delay in seconds before restarting a crashed worker |
+| `ulak.worker_restart_delay` | int | 5s | 1-300 | POSTMASTER | Delay in seconds before restarting a worker that crashed or was stopped with `pg_terminate_backend()` |
 
 ---
 
@@ -33,14 +33,20 @@ These parameters control background worker processes. Both require a **server re
 | `ulak.poll_interval` | int | 500ms | 100-60000 | SIGHUP | Queue polling frequency in milliseconds |
 | `ulak.batch_size` | int | 200 | 1-1000 | SIGHUP | Number of messages processed per batch cycle |
 | `ulak.max_queue_size` | int | 1000000 | 0-INT_MAX | SIGHUP | Backpressure threshold; 0 disables the limit |
-| `ulak.wake_notify` | bool | off | | SIGHUP | Also `NOTIFY ulak_new_msg` when messages are queued. Workers inside PostgreSQL are woken through shared memory at commit; turn this on only when external worker processes that LISTEN share the queue |
+| `ulak.wake_notify` | bool | off | | SIGHUP | Also `NOTIFY ulak_new_msg` when messages are queued. Workers inside PostgreSQL are woken through shared memory at commit; turn this on only for other processes that `LISTEN ulak_new_msg` |
 | `ulak.notify_throttle_ms` | int | 100 | 0-60000 | SIGHUP | With `ulak.wake_notify = on`, a session sends at most one NOTIFY per this many milliseconds (0 = every commit). Every notifying commit is serialised by PostgreSQL behind one lock, so unthrottled NOTIFY caps the senders' commit rate |
 
 ---
 
 ## Retry & Backoff
 
-ulak uses a linear backoff strategy. The delay for retry N is calculated as: `min(retry_base_delay + (N * retry_increment), retry_max_delay)`.
+The endpoint's `retry_policy.backoff` picks the strategy; the delays come from these settings. For retry N (the number of attempts already made):
+
+- `exponential` (the default): `min(retry_base_delay * 2^N, retry_max_delay)`
+- `linear`: `min(retry_base_delay + N * retry_increment, retry_max_delay)`
+- `fixed`: `retry_base_delay` every time
+
+A `Retry-After` header on HTTP 429/503 replaces the computed delay (see [Reliability](Reliability#http-retry-after-header)).
 
 | Parameter | Type | Default | Range | Context | Description |
 |-----------|------|---------|-------|---------|-------------|
@@ -55,7 +61,7 @@ ulak uses a linear backoff strategy. The delay for retry N is calculated as: `mi
 
 | Parameter | Type | Default | Range | Context | Description |
 |-----------|------|---------|-------|---------|-------------|
-| `ulak.stale_recovery_timeout` | int | 300s | 60-3600 | SIGHUP | Timeout in seconds after which in-flight messages are considered stuck and eligible for recovery. Workers refresh `processing_started_at` of in-flight rows every quarter of this, so keep endpoint timeouts well below it. |
+| `ulak.stale_recovery_timeout` | int | 300s | 60-3600 | SIGHUP | Timeout in seconds after which in-flight messages are considered stuck and eligible for recovery. Worker 0 checks this often. Each recovery charges a retry, and a message whose retries are used up goes to the DLQ. Workers refresh `processing_started_at` of in-flight rows every quarter of this, so keep endpoint timeouts well below it. |
 
 ---
 
@@ -66,7 +72,7 @@ The circuit breaker protects endpoints from being overwhelmed during failures. A
 | Parameter | Type | Default | Range | Context | Description |
 |-----------|------|---------|-------|---------|-------------|
 | `ulak.circuit_breaker_threshold` | int | 10 | 1-1000 | SIGHUP | Consecutive failures required to open the circuit |
-| `ulak.circuit_breaker_cooldown` | int | 30s | 5-3600 | SIGHUP | Cooldown period in seconds before a half-open probe is attempted |
+| `ulak.circuit_breaker_cooldown` | int | 30s | 5-3600 | SIGHUP | Cooldown period in seconds before a half-open probe is attempted. Also how long a probe may stay out with no result before another worker sends a new one |
 
 ---
 
@@ -80,7 +86,7 @@ The circuit breaker protects endpoints from being overwhelmed during failures. A
 | `ulak.http_ssl_verify_peer` | bool | `true` | -- | SIGHUP | Enable SSL peer certificate verification |
 | `ulak.http_ssl_verify_host` | bool | `true` | -- | SIGHUP | Enable SSL hostname verification |
 | `ulak.http_allow_internal_urls` | bool | `false` | -- | SUSET | Allow dispatching to internal/private IP addresses (SSRF bypass); requires superuser |
-| `ulak.http_batch_capacity` | int | 200 | 1-1000 | SIGHUP | HTTP batch buffer size |
+| `ulak.http_batch_capacity` | int | 200 | 1-1000 | SIGHUP | Initial size of the per-endpoint pending request array; it grows when a batch holds more rows |
 | `ulak.http_max_connections_per_host` | int | 10 | 1-100 | SIGHUP | Maximum concurrent connections per host |
 | `ulak.http_max_total_connections` | int | 25 | 1-200 | SIGHUP | Maximum total concurrent HTTP connections |
 | `ulak.http_flush_timeout` | int | 30000ms | 1000-300000 | SIGHUP | Batch flush timeout in milliseconds |
@@ -94,8 +100,8 @@ The circuit breaker protects endpoints from being overwhelmed during failures. A
 
 | Parameter | Type | Default | Range | Context | Description |
 |-----------|------|---------|-------|---------|-------------|
-| `ulak.max_payload_size` | int | 1048576 | 1024-104857600 | SIGHUP | Maximum message payload size in bytes (default 1 MB) |
-| `ulak.cloudevents_source` | string | `"/ulak"` | -- | SIGHUP | Source URI used in CloudEvents envelope |
+| `ulak.max_payload_size` | int | 1048576 | 1024-104857600 | SIGHUP | Maximum message payload size in bytes (default 1 MB), enforced by every enqueue function |
+| `ulak.cloudevents_source` | string | `"/ulak"` | -- | SIGHUP | Source URI used in CloudEvents envelope. CloudEvents identifies an event by `source` + `id`, and `id` is built from the queue row id, so installations that deliver to the same receiver should each set a distinct source |
 
 ---
 
@@ -115,11 +121,11 @@ The circuit breaker protects endpoints from being overwhelmed during failures. A
 
 | Parameter | Type | Default | Range | Context | Description |
 |-----------|------|---------|-------|---------|-------------|
-| `ulak.kafka_delivery_timeout` | int | 30000ms | 5000-300000 | SIGHUP | Delivery confirmation timeout in milliseconds |
+| `ulak.kafka_delivery_timeout` | int | 30000ms | 5000-300000 | SIGHUP | Delivery confirmation timeout in milliseconds. Also the default librdkafka `message.timeout.ms`, so librdkafka stops retrying a message when ulak stops waiting for it |
 | `ulak.kafka_poll_interval` | int | 100ms | 10-1000 | SIGHUP | Producer poll interval in milliseconds |
 | `ulak.kafka_flush_timeout` | int | 5000ms | 1000-60000 | SIGHUP | Batch flush timeout in milliseconds |
 | `ulak.kafka_batch_capacity` | int | 64 | 16-1024 | SIGHUP | Maximum pending messages in producer buffer |
-| `ulak.kafka_acks` | string | `"all"` | `0`, `1`, `-1`, `all` | SIGHUP | Broker acknowledgment level |
+| `ulak.kafka_acks` | string | `"all"` | `0`, `1`, `-1`, `all` | SIGHUP | Broker acknowledgment level. `0` and `1` turn the idempotent producer off (librdkafka requires `acks=all` for it); `all`/`-1` keep it on |
 | `ulak.kafka_compression` | string | `"snappy"` | `none`, `gzip`, `snappy`, `lz4`, `zstd` | SIGHUP | Message compression algorithm |
 
 ---
@@ -132,7 +138,7 @@ The circuit breaker protects endpoints from being overwhelmed during failures. A
 |-----------|------|---------|-------|---------|-------------|
 | `ulak.mqtt_keepalive` | int | 60s | 10-600 | SIGHUP | Keep-alive interval in seconds |
 | `ulak.mqtt_timeout` | int | 5000ms | 1000-60000 | SIGHUP | Operation timeout in milliseconds |
-| `ulak.mqtt_default_qos` | int | 0 | 0-2 | SIGHUP | Default MQTT Quality of Service level |
+| `ulak.mqtt_default_qos` | int | 1 | 0-2 | SIGHUP | Default MQTT Quality of Service level for endpoints without `qos`: 1 (at-least-once). Earlier versions defaulted to 0 (at-most-once), which marks a row delivered without a broker acknowledgment |
 | `ulak.mqtt_default_port` | int | 1883 | 1-65535 | SIGHUP | Default broker port |
 
 ---

@@ -825,7 +825,7 @@ SELECT ulak.cleanup_event_log();
 
 ### ulak._check_backpressure
 
-Internal function that raises an error if the queue size exceeds `ulak.max_queue_size`. Called automatically by send functions.
+Internal function that raises an error if the queue size exceeds `ulak.max_queue_size`. Called automatically by send functions; the batch and publish functions pass the number of rows they are about to insert, so one call cannot overfill the queue.
 
 ```sql
 ulak._check_backpressure(p_projected_additional bigint DEFAULT 0) → void
@@ -836,9 +836,35 @@ ulak._check_backpressure(p_projected_additional bigint DEFAULT 0) → void
 
 ---
 
+### ulak._limit_setting
+
+Internal function that returns an enqueue limit, `max_payload_size` or `max_queue_size`, for the PL/pgSQL enqueue functions: the server setting (`ulak.max_payload_size` / `ulak.max_queue_size`, `SIGHUP`), which a session cannot raise.
+
+```sql
+ulak._limit_setting(p_name text) → bigint
+```
+
+**Implementation:** C
+**Roles:** A (internal)
+
+---
+
+### ulak._check_payload_size
+
+Internal function that raises SQLSTATE `54000` when any of the given payloads is larger than `ulak.max_payload_size` (default 1 MB). Called by `send_with_options`, `send_batch`, `send_batch_with_priority`, `publish` and `publish_batch` (since 0.3.0); `send` performs the same check in C.
+
+```sql
+ulak._check_payload_size(p_payloads jsonb[]) → void
+```
+
+**Implementation:** PL/pgSQL
+**Roles:** A (internal)
+
+---
+
 ### ulak.enable_fast_mode
 
-Set `synchronous_commit = off` for the current session to improve throughput at the cost of durability guarantees.
+Set `synchronous_commit = off` for the current transaction (`SET LOCAL`) to improve throughput. A crash can lose the last ~600 ms of commits (three `wal_writer_delay` intervals); the message is lost together with its transaction's business rows, and workers deliver it only after their claim commit has flushed it to local disk. A failover can still lose such a transaction. See [Message Features](Message-Features#fast-mode).
 
 ```sql
 ulak.enable_fast_mode() → void
@@ -849,7 +875,7 @@ ulak.enable_fast_mode() → void
 
 ```sql
 SELECT ulak.enable_fast_mode();
--- Subsequent sends in this session use async commit
+-- Subsequent sends in this transaction use async commit
 SELECT ulak.send('my-webhook', '{"fast": true}'::jsonb);
 ```
 
