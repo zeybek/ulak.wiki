@@ -244,6 +244,12 @@ so the worker does not have to be stopped.
 
 ### Notable changes when upgrading to 0.3.0
 
+0.3.0 also fixes three security issues in every earlier version: a heap overflow on large OAuth2
+token responses ([GHSA-947w-gmff-qhrr](https://github.com/zeybek/ulak/security/advisories/GHSA-947w-gmff-qhrr)),
+gaps in the SSRF guard ([GHSA-mp5h-5pp8-gm88](https://github.com/zeybek/ulak/security/advisories/GHSA-mp5h-5pp8-gm88))
+and Redis TLS accepting certificates for other host names
+([GHSA-xfpc-q857-gr8c](https://github.com/zeybek/ulak/security/advisories/GHSA-xfpc-q857-gr8c)).
+
 - `send_with_options()`, `send_batch()`, `send_batch_with_priority()`, `publish()`
   and `publish_batch()` reject a payload larger than `ulak.max_payload_size`
   (SQLSTATE `54000`), as `send()` already did, and `send_batch()` /
