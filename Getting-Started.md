@@ -267,7 +267,9 @@ so the worker does not have to be stopped.
   bound to one id) sends the endpoint's messages to the DLQ, AWS IoT policies
   that name client ids need the new ids too, and a topic ACL keyed on the client
   id (`%c` in a Mosquitto ACL file) makes the broker drop the publishes while
-  still acknowledging them, so they are lost without an error.
+  still acknowledging them, so they are lost without an error. With the new
+  endpoint option `"protocol_version": "5"` such a refusal fails the row
+  instead (see [Protocol-MQTT](Protocol-MQTT)).
 - MQTT connection refusals that clear by themselves (server unavailable, busy,
   quota) are retried.
 - AMQP: a mandatory publish that the broker returns as unroutable is retried

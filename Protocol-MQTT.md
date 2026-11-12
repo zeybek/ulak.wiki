@@ -41,7 +41,8 @@ The background worker will publish the message to the `sensors/temperature` topi
 | `retain` | boolean | `false` | Set the MQTT retain flag on published messages. Retained messages are stored by the broker and delivered to future subscribers. |
 | `username` | string | -- | MQTT authentication username. |
 | `password` | string | -- | MQTT authentication password. |
-| `clean_session` | boolean | `true` | Start a clean MQTT session. When `false`, the broker stores subscriptions and unacknowledged messages between connections. |
+| `clean_session` | boolean | `true` | Start a clean MQTT session. When `false`, the broker stores subscriptions and unacknowledged messages between connections (MQTT 3.1.1; with `protocol_version` `"5"` ulak sets no session expiry, so the session still ends when the connection closes). |
+| `protocol_version` | string | `"3.1.1"` | MQTT version to connect with: `"3.1.1"` or `"5"`. With `"5"` the broker's acknowledgment carries a reason code, so a publish it refuses (for example by an ACL) fails the row instead of completing it; see [Publishes the broker refuses](#qos-levels). The broker must support MQTT 5. |
 | `tls` | boolean | `false` | Enable TLS encryption for the broker connection. |
 | `tls_ca_cert` | string | -- | Path to CA certificate file for verifying the broker. |
 | `tls_cert` | string | -- | Path to client certificate file for mutual TLS (mTLS). |
@@ -95,7 +96,7 @@ MQTT defines three Quality of Service levels that trade throughput for delivery 
 
 **QoS 2** provides the strongest guarantee at the cost of additional round trips. Use it when duplicate messages are unacceptable.
 
-**Publishes the broker refuses.** ulak connects with MQTT 3.1.1, whose acknowledgments carry no reason code. A broker that refuses a publish by its access rules can still acknowledge it (Mosquitto does), and the row is then marked `completed` although the message was dropped. Make sure the endpoint's user, and its client id (see `client_id` above), may publish to the topic. MQTT 5, whose acknowledgments carry a reason code, would let ulak report such a refusal; ulak does not use it yet.
+**Publishes the broker refuses.** ulak connects with MQTT 3.1.1, whose acknowledgments carry no reason code. A broker that refuses a publish by its access rules can still acknowledge it (Mosquitto does), and the row is then marked `completed` although the message was dropped. Make sure the endpoint's user, and its client id (see `client_id` above), may publish to the topic, or connect with MQTT 5 (`"protocol_version": "5"`): its acknowledgments carry a reason code, and ulak fails a refused publish with that reason (`not authorized` is permanent, see Error Classification). QoS 0 has no acknowledgment at all, so a refusal stays invisible there in either version.
 
 The default QoS level is controlled by the `ulak.mqtt_default_qos` GUC parameter (default: 1, at-least-once; earlier versions defaulted to 0) and can be overridden per-endpoint via the `qos` config field.
 
@@ -234,7 +235,8 @@ The MQTT dispatcher classifies libmosquitto error codes into permanent and retry
 |------------|---------|
 | `MOSQ_ERR_INVAL` | Invalid arguments to mosquitto function |
 | `MOSQ_ERR_PROTOCOL` | MQTT protocol violation |
-| `MOSQ_ERR_CONN_REFUSED` | Broker refused the connection in its CONNACK for a reason that will not change by itself: bad user name or password, not authorized, unacceptable protocol version, client identifier rejected (MQTT 5 reason codes 0x84-0x87 and 0x8C likewise) |
+| Refused CONNACK | Broker refused the connection for a reason that will not change by itself: bad user name or password, not authorized, unacceptable protocol version, client identifier rejected; with MQTT 5 also banned (0x8A), bad authentication method (0x8C), retain or QoS not supported (0x9A, 0x9B). libmosquitto reports an MQTT 5 refusal as `MOSQ_ERR_PROTOCOL`, so ulak classifies it by the CONNACK reason code |
+| Refused publish (MQTT 5) | PUBACK or PUBREC reason code not authorized (0x87), topic name invalid (0x90) or payload format invalid (0x99) |
 | `MOSQ_ERR_AUTH` | Authentication failure |
 | `MOSQ_ERR_ACL_DENIED` | Access control denied |
 | `MOSQ_ERR_PAYLOAD_SIZE` | Payload exceeds broker maximum |
@@ -252,6 +254,7 @@ All other errors are treated as retryable, including:
 - Network I/O errors
 - DNS resolution failures
 - Broker temporarily unavailable: a CONNACK refusal such as "server unavailable", "server busy", quota or connection-rate exceeded
+- A publish refused (MQTT 5) with an unspecified or implementation-specific error, packet identifier in use, or quota exceeded
 - `MOSQ_ERR_TLS` (TLS failure while connecting or publishing)
 - A connect that gets no CONNACK within `ulak.mqtt_timeout`: the TCP connect, TLS handshake and CONNACK are driven by `mosquitto_loop()` under that deadline (`mosquitto_connect_async`), so an unreachable broker costs `ulak.mqtt_timeout`, not the kernel's TCP connect timeout. The host name lookup itself is still blocking.
 
