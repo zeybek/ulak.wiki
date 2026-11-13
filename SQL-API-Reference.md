@@ -262,7 +262,7 @@ SELECT ulak.disable_endpoint('payment-webhook');
 Define a new event type with an optional JSON Schema for payload validation.
 
 ```sql
-ulak.create_event_type(p_name text, p_description text, p_schema jsonb) → bigint
+ulak.create_event_type(p_name text, p_description text DEFAULT NULL, p_schema jsonb DEFAULT NULL) → bigint
 ```
 
 **Returns:** Event type ID
@@ -301,7 +301,7 @@ SELECT ulak.drop_event_type('user.created');
 Subscribe an endpoint to an event type with an optional filter.
 
 ```sql
-ulak.subscribe(p_event_type text, p_endpoint_name text, p_filter jsonb) → bigint
+ulak.subscribe(p_event_type text, p_endpoint_name text, p_filter jsonb DEFAULT NULL) → bigint
 ```
 
 **Returns:** Subscription ID
@@ -899,7 +899,7 @@ SELECT ulak.send('my-webhook', '{"fast": true}'::jsonb);
 ## See Also
 
 - [Getting Started](Getting-Started) -- Installation and first steps
-- [Configuration Reference](Configuration-Reference) -- All 57 GUC parameters
+- [Configuration Reference](Configuration-Reference) -- All 59 GUC parameters
 - [Architecture](Architecture) -- Internal design and worker model
 - [Security](Security) -- RBAC roles and access control
 - [Protocol: HTTP](Protocol-HTTP) | [Kafka](Protocol-Kafka) | [MQTT](Protocol-MQTT) | [Redis](Protocol-Redis) | [AMQP](Protocol-AMQP) | [NATS](Protocol-NATS)

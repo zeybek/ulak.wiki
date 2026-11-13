@@ -24,8 +24,8 @@
 - [Security](Security)
 
 **Reference**
-- [Configuration (57 GUCs)](Configuration-Reference)
-- [SQL API (40 Functions)](SQL-API-Reference)
+- [Configuration (59 GUCs)](Configuration-Reference)
+- [SQL API (41 Functions)](SQL-API-Reference)
 
 **Development**
 - [Building & Testing](Building-and-Testing)

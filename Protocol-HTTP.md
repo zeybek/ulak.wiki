@@ -644,6 +644,6 @@ All HTTP-related GUC parameters. Changes take effect after `SELECT pg_reload_con
 - [Apache Kafka](Protocol-Kafka) | [MQTT](Protocol-MQTT) | [Redis Streams](Protocol-Redis) | [AMQP / RabbitMQ](Protocol-AMQP) | [NATS / JetStream](Protocol-NATS) -- Other protocol dispatchers
 - [Security](Security) -- RBAC, SSRF protection, credential lifecycle, TLS hardening
 - [Reliability](Reliability) -- Circuit breaker, retry strategies, DLQ management
-- [Configuration Reference](Configuration-Reference) -- All 57 GUC parameters
+- [Configuration Reference](Configuration-Reference) -- All 59 GUC parameters
 - [SQL API Reference](SQL-API-Reference) -- Complete function reference
 - [System Architecture](Architecture) -- Worker model, dispatcher cache, batch processing pipeline

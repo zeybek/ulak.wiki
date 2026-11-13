@@ -91,8 +91,8 @@ COMMIT;
 
 | Page | Description |
 |------|-------------|
-| [Configuration (57 GUCs)](Configuration-Reference) | All `ulak.*` GUC parameters with defaults, ranges, and reload semantics |
-| [SQL API (40 Functions)](SQL-API-Reference) | Complete function reference: send, publish, monitor, DLQ, archive |
+| [Configuration (59 GUCs)](Configuration-Reference) | All `ulak.*` GUC parameters with defaults, ranges, and reload semantics |
+| [SQL API (41 Functions)](SQL-API-Reference) | Complete function reference: send, publish, monitor, DLQ, archive |
 
 ### Development
 

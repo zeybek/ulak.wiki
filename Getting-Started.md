@@ -322,7 +322,7 @@ and Redis TLS accepting certificates for other host names
 
 - [System Architecture](Architecture) -- Understand the worker model, queue design, and dispatcher factory
 - [Protocol-HTTP](Protocol-HTTP), [Protocol-Kafka](Protocol-Kafka), [Protocol-MQTT](Protocol-MQTT), [Protocol-Redis](Protocol-Redis), [Protocol-AMQP](Protocol-AMQP), [Protocol-NATS](Protocol-NATS) -- Deep dive into each protocol's configuration options
-- [Configuration Reference](Configuration-Reference) -- All 57 GUC parameters with defaults, ranges, and reload semantics
+- [Configuration Reference](Configuration-Reference) -- All 59 GUC parameters with defaults, ranges, and reload semantics
 - [Security](Security) -- RBAC roles, SSRF protection, TLS, and authentication methods
 - [Reliability](Reliability) -- Circuit breaker, retry strategies, and DLQ management
 - [Monitoring](Monitoring) -- Health checks, metrics, and operational dashboards

@@ -105,7 +105,7 @@ docker exec ulak-postgres-1 bash -c \
   "cd /src/ulak && make installcheck-regress"
 ```
 
-This runs 27 regression tests followed by 12 isolation tests in a single pass.
+This runs 29 regression tests followed by 13 isolation tests in a single pass.
 
 ### TAP Tests
 
@@ -114,7 +114,7 @@ docker exec ulak-postgres-1 bash -c \
   "cd /src/ulak && make installcheck-tap"
 ```
 
-Requires `libipc-run-perl` (included in the Dockerfile). TAP tests cover worker lifecycle scenarios: startup, SIGHUP reload, and stale worker recovery.
+Requires `libipc-run-perl` (included in the Dockerfile). The TAP tests in `t/` start their own PostgreSQL cluster and cover the worker lifecycle: startup, SIGHUP reload, stale recovery, wake-up at commit, claiming before delivery, restart after a worker is terminated, delivery outcomes and errors, and shutdown while a synchronous standby is missing or a lock is held.
 
 ### All Tests (Regression + Isolation + TAP)
 
@@ -158,22 +158,23 @@ make test-smoke    # Regression + HTTP E2E only
 
 | Category | Count | What's Tested |
 |----------|-------|---------------|
-| Regression | 27 | Schema creation, endpoint CRUD, validation, queue operations, constraints, triggers, HTTP config, SQL functions, RBAC, error handling, event types, pub/sub, ordering keys, HTTP auth, production hardening, message lifecycle, CloudEvents, advanced operations, HTTP proxy, protocol configs (Kafka, Redis, MQTT, AMQP, NATS), metrics |
-| Isolation | 12 | `FOR UPDATE SKIP LOCKED`, modulo partitioning, ordering key serialization, circuit breaker (threshold, recovery), batch mark-processing, retry visibility, priority contention, idempotency conflict, DLQ concurrent redrive |
-| TAP | 3 | Worker startup, SIGHUP configuration reload, stale worker recovery |
-| E2E | ~113 | Live protocol delivery, batching, circuit breaker behavior, stress testing across HTTP, Kafka, Redis, MQTT, AMQP, NATS |
+| Regression | 29 | Schema creation, endpoint CRUD, validation, queue operations, constraints, triggers, HTTP config, SQL functions, RBAC, error handling, event types, pub/sub, ordering keys, HTTP auth, production hardening, message lifecycle, CloudEvents, advanced operations, HTTP proxy, protocol configs (Kafka, Redis, MQTT, AMQP, NATS), metrics, worker wake-up, SSRF guard |
+| Isolation | 13 | `FOR UPDATE SKIP LOCKED`, modulo partitioning, ordering key serialization, circuit breaker (threshold, recovery), batch mark-processing, retry visibility, priority contention, idempotency conflict, DLQ concurrent redrive |
+| TAP | 10 | Worker startup, SIGHUP configuration reload, stale recovery, wake-up latency, claim before delivery, worker restart, delivery outcomes, delivery errors, missing synchronous standby, lock timeout |
+| E2E | 8 suites | Live protocol delivery, batching, circuit breaker behavior, stress testing across HTTP, Kafka, Redis, MQTT, AMQP, NATS |
 | CI Matrix | PG 14-18 | All PostgreSQL versions with all protocols enabled |
 
 ---
 
 ## CI Pipeline
 
-The CI pipeline runs on every push to `main` and every pull request. Draft PRs are skipped.
+The full pipeline runs on every pull request to `main`. On a draft PR only the release metadata check runs. A push to `main` runs a PostgreSQL 18 smoke pass (regression, isolation and TAP), and the full matrix can be started by hand with `workflow_dispatch`.
 
 ### Jobs
 
 | Job | Description | PG Versions |
 |-----|-------------|-------------|
+| **Release metadata** | `scripts/release_check.py`: version files agree and an upgrade script reaches the current version | N/A |
 | **Static Analysis** | clang-format-22 (formatting) + cppcheck (warnings, performance, portability) | N/A |
 | **clang-tidy** | Deep AST-based analysis with `compile_commands.json` via `bear` | PG 18 |
 | **Regression + Isolation** | `make installcheck-regress` with all protocols | 14, 15, 16, 17, 18 |
@@ -186,7 +187,7 @@ The regression and TAP jobs each run a 5-version matrix (`fail-fast: false`), so
 
 | File | Trigger |
 |------|---------|
-| `.github/workflows/ci.yml` | Push to `main` |
+| `.github/workflows/ci.yml` | Push to `main` (PG 18 smoke pass), manual dispatch (full matrix) |
 | `.github/workflows/pr.yml` | Pull request to `main` |
 | `.github/workflows/_reusable-regression.yml` | Reusable: regression + isolation |
 | `.github/workflows/_reusable-tap.yml` | Reusable: TAP tests |
@@ -270,7 +271,7 @@ Before submitting a pull request:
 5. Add or update tests in `tests/regress/sql/`, `tests/regress/expected/`, or `tests/isolation/` for new functionality
 6. Maintain PostgreSQL 14-18 compatibility (use `#if PG_VERSION_NUM` guards for version-specific code)
 7. Write commit messages explaining "why", not just "what"
-8. Update `CHANGELOG.md` to reflect the changes
+8. Leave `CHANGELOG.md` alone: release-please generates it from the commit messages
 
 ---
 
@@ -299,13 +300,14 @@ typedef struct DispatcherOperations {
     bool (*produce)(Dispatcher *self, const char *payload, int64 msg_id, char **error_msg);
     int  (*flush)(Dispatcher *self, int timeout_ms, int64 **failed_ids, int *failed_count, char ***failed_errors);
     bool (*supports_batch)(Dispatcher *self);
-    DispatchResult *(*dispatch_extended)(Dispatcher *self, const char *payload, Jsonb *headers, Jsonb *metadata, char **error_msg);
+    bool (*dispatch_ex)(Dispatcher *self, const char *payload, Jsonb *headers, Jsonb *metadata, DispatchResult *result);
+    bool (*produce_ex)(Dispatcher *self, const char *payload, int64 msg_id, Jsonb *headers, Jsonb *metadata, char **error_msg);
 } DispatcherOperations;
 ```
 
 ### 3. Register in the Factory
 
-Add a `case` to `dispatcher_create()` in `src/dispatchers/dispatcher.c`:
+Add a `case` to `dispatcher_create()` and to `dispatcher_validate_config()` in `src/dispatchers/dispatcher.c`, and the `PROTOCOL_TYPE_MYPROTO` value to the `ProtocolType` enum in `src/core/entities.h`:
 
 ```c
 #ifdef ENABLE_MYPROTO
@@ -332,7 +334,7 @@ If the protocol needs configuration parameters, add `DefineCustom*Variable()` ca
 
 ### 6. Update Docker and SQL
 
-- Add the library to `Dockerfile` (the `apt-get install` line)
+- Add the library to `Dockerfile` (the `apt-get install` line) and to both stages of `Dockerfile.publish`
 - Add the service to `docker-compose.yml` if a broker is needed
 - Add the protocol to the `CHECK (protocol IN (...))` constraint in `sql/ulak.sql`
 
@@ -348,5 +350,5 @@ If the protocol needs configuration parameters, add `DefineCustom*Variable()` ca
 
 - [Getting Started](Getting-Started) -- Quick start guide with Docker setup
 - [Architecture](Architecture) -- System design, worker model, and dispatcher factory
-- [Configuration Reference](Configuration-Reference) -- All 57 GUC parameters
+- [Configuration Reference](Configuration-Reference) -- All 59 GUC parameters
 - [Protocol HTTP](Protocol-HTTP) -- HTTP dispatcher as a reference implementation

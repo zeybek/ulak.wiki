@@ -281,6 +281,6 @@ All parameters have `PGC_SIGHUP` context -- they can be changed with `ALTER SYST
 - [Architecture](Architecture) -- Dispatcher factory, batch delivery model, dispatcher cache
 - [Security](Security) -- Credential zeroing, TLS configuration
 - [Reliability](Reliability) -- Circuit breaker, retry backoff, DLQ
-- [Configuration Reference](Configuration-Reference) -- All 57 GUC parameters
+- [Configuration Reference](Configuration-Reference) -- All 59 GUC parameters
 - [SQL API Reference](SQL-API-Reference) -- `send()`, `send_with_options()`, `create_endpoint()`
 - [Protocol-HTTP](Protocol-HTTP) | [Protocol-Kafka](Protocol-Kafka) | [Protocol-Redis](Protocol-Redis) | [Protocol-AMQP](Protocol-AMQP) | [Protocol-NATS](Protocol-NATS)

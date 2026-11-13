@@ -628,8 +628,8 @@ The `worker_batch_context` static pointer ensures the batch context is always cl
 ## See Also
 
 - [Getting Started](Getting-Started) -- Quick setup and first message
-- [Configuration Reference](Configuration-Reference) -- All 57 GUCs
-- [SQL API Reference](SQL-API-Reference) -- All 40 SQL functions
+- [Configuration Reference](Configuration-Reference) -- All 59 GUCs
+- [SQL API Reference](SQL-API-Reference) -- All 41 SQL functions
 - [Reliability](Reliability) -- Circuit breakers, DLQ, retry policies
 - [Monitoring](Monitoring) -- Shared memory stats, health checks
 - [Protocol-HTTP](Protocol-HTTP) | [Protocol-Kafka](Protocol-Kafka) | [Protocol-MQTT](Protocol-MQTT) | [Protocol-Redis](Protocol-Redis) | [Protocol-AMQP](Protocol-AMQP) | [Protocol-NATS](Protocol-NATS)

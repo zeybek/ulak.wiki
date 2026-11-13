@@ -631,7 +631,7 @@ The limit is a `SIGHUP` setting that a session cannot change; the enqueue functi
 
 ## See Also
 
-- [Configuration Reference](Configuration-Reference) -- Full list of 57 GUC parameters
+- [Configuration Reference](Configuration-Reference) -- Full list of 59 GUC parameters
 - [Protocol: HTTP](Protocol-HTTP) -- HTTP endpoint configuration details
 - [Protocol: AMQP](Protocol-AMQP) -- AMQP/RabbitMQ endpoint configuration
 - [Protocol: NATS](Protocol-NATS) -- NATS/JetStream endpoint configuration

@@ -2,7 +2,7 @@
 
 All ulak GUC parameters use the `ulak.` prefix. Set them in `postgresql.conf` or via `ALTER SYSTEM`. Parameters with **POSTMASTER** context require a full server restart to take effect. Parameters with **SIGHUP** context only need a configuration reload (`SELECT pg_reload_conf();`). Parameters with **SUSET** context require superuser privileges.
 
-There are **57 parameters** in total across 15 categories.
+There are **59 parameters** in total across 14 categories.
 
 ---
 
